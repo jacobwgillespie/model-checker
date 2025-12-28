@@ -1,9 +1,12 @@
 {
-  "name": "model-checker",
-  "module": "index.ts",
-  "type": "module",
   "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "biome check",
+    "fmt": "biome check --write"
+  },
   "devDependencies": {
+    "@biomejs/biome": "^2.3.10",
     "@types/bun": "latest"
   },
   "peerDependencies": {

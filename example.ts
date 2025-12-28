@@ -1,4 +1,4 @@
-import { run, type Model, type Transition } from "./checker";
+import {actorModel, compose, entity, run, when} from './checker'
 
 // =============================================================================
 // OCI Registry Garbage Collection Race Condition
@@ -17,34 +17,33 @@ import { run, type Model, type Transition } from "./checker";
 // Race condition: blob is marked for deletion, but concurrently a push arrives
 // that wants to reference that blob.
 
-type BlobDBState = "exists" | "marked" | "deleted";
-type BlobS3State = "exists" | "deleted";
-type ManifestState = "none" | "exists";
-type BlobLinkState = "none" | "exists";
+type BlobDBState = 'exists' | 'marked' | 'deleted'
+type BlobS3State = 'exists' | 'deleted'
+type ManifestState = 'none' | 'exists'
+type BlobLinkState = 'none' | 'exists'
 
 // GC worker phases
 type GCPhase =
-  | "idle"
-  | "marked_blob" // marked blob for deletion
-  | "deleted_s3" // deleted from S3
-  | "deleted_db" // deleted from DB (done)
-  | "aborted"; // aborted because link appeared
+  | 'idle'
+  | 'marked_blob' // marked blob for deletion
+  | 'deleted_s3' // deleted from S3
+  | 'deleted_db' // deleted from DB (done)
+  | 'aborted' // aborted because link appeared
 
 // Pusher phases
 type PusherPhase =
-  | "idle"
-  | "created_manifest" // created manifest record
-  | "created_link" // created blob link (done)
-  | "failed"; // failed because blob was deleted
+  | 'idle'
+  | 'created_manifest' // created manifest record
+  | 'created_link' // created blob link (done)
+  | 'failed' // failed because blob was deleted
 
 interface RegistryState {
-  blobDB: BlobDBState;
-  blobS3: BlobS3State;
-  manifest: ManifestState;
-  blobLink: BlobLinkState;
-
-  gc: GCPhase;
-  pusher: PusherPhase;
+  blobDB: BlobDBState
+  blobS3: BlobS3State
+  manifest: ManifestState
+  blobLink: BlobLinkState
+  gc: GCPhase
+  pusher: PusherPhase
 }
 
 const formatRegistry = (s: RegistryState) =>
@@ -52,245 +51,164 @@ const formatRegistry = (s: RegistryState) =>
     `  blobDB: ${s.blobDB.padEnd(8)} blobS3: ${s.blobS3.padEnd(8)}`,
     `  manifest: ${s.manifest.padEnd(6)} blobLink: ${s.blobLink}`,
     `  gc: ${s.gc.padEnd(12)} pusher: ${s.pusher}`,
-  ].join("\n");
+  ].join('\n')
 
-const registryInvariants: Model<RegistryState>["invariants"] = [
+const registryInvariants = [
   {
     // CRITICAL: If a blob link exists, the S3 data must exist!
-    // Otherwise we have data loss - manifest references non-existent data
-    name: "no dangling blob links (S3 data exists)",
-    check: (state) => {
-      if (state.blobLink === "exists") {
-        return state.blobS3 === "exists";
-      }
-      return true;
-    },
+    name: 'no dangling blob links (S3 data exists)',
+    check: (s: RegistryState) => (s.blobLink === 'exists' ? s.blobS3 === 'exists' : true),
   },
   {
-    // If a blob link exists, the blob DB record should exist
-    name: "no dangling blob links (DB record exists)",
-    check: (state) => {
-      if (state.blobLink === "exists") {
-        return state.blobDB !== "deleted";
-      }
-      return true;
-    },
+    name: 'no dangling blob links (DB record exists)',
+    check: (s: RegistryState) => (s.blobLink === 'exists' ? s.blobDB !== 'deleted' : true),
   },
   {
-    // Manifest should only exist if pusher created it
-    name: "manifest consistency",
-    check: (state) => {
-      if (state.manifest === "exists") {
-        return state.pusher !== "idle";
-      }
-      return true;
-    },
+    name: 'manifest consistency',
+    check: (s: RegistryState) => (s.manifest === 'exists' ? s.pusher !== 'idle' : true),
   },
-];
+]
+
+const initialState: RegistryState = {
+  blobDB: 'exists',
+  blobS3: 'exists',
+  manifest: 'none',
+  blobLink: 'none',
+  gc: 'idle',
+  pusher: 'idle',
+}
+
+console.log('='.repeat(70))
+console.log('OCI Registry GC Race Condition - Model Checking')
+console.log('='.repeat(70))
+console.log()
 
 // =============================================================================
 // Model 1: Naive GC (has race condition)
 // =============================================================================
 // GC doesn't re-check for links after marking, leading to potential data loss
 
-console.log("=".repeat(70));
-console.log("OCI Registry GC Race Condition - Model Checking");
-console.log("=".repeat(70));
-console.log();
-
-const naiveGCModel: Model<RegistryState> = {
-  init: () => [
-    {
-      // Initial state: blob exists, no manifest yet, GC is about to run
-      blobDB: "exists",
-      blobS3: "exists",
-      manifest: "none",
-      blobLink: "none",
-      gc: "idle",
-      pusher: "idle",
-    },
-  ],
-
-  next: (state) => {
-    const transitions: Transition<RegistryState>[] = [];
-
-    // =========================================================================
-    // GC Worker transitions
-    // =========================================================================
-
-    if (state.gc === "idle" && state.blobDB === "exists") {
-      // GC marks blob for deletion (assumes no links exist)
-      transitions.push({
-        action: "GC: mark blob for deletion",
-        state: { ...state, blobDB: "marked", gc: "marked_blob" },
-      });
-    }
-
-    if (state.gc === "marked_blob" && state.blobS3 === "exists") {
-      // GC deletes blob from S3 (NAIVE: doesn't re-check for links!)
-      transitions.push({
-        action: "GC: delete blob from S3",
-        state: { ...state, blobS3: "deleted", gc: "deleted_s3" },
-      });
-    }
-
-    if (state.gc === "deleted_s3" && state.blobDB === "marked") {
-      // GC deletes blob record from DB
-      transitions.push({
-        action: "GC: delete blob from DB",
-        state: { ...state, blobDB: "deleted", gc: "deleted_db" },
-      });
-    }
-
-    // =========================================================================
-    // Pusher transitions
-    // =========================================================================
-
-    if (state.pusher === "idle" && state.manifest === "none") {
-      // Pusher creates manifest record
-      transitions.push({
-        action: "Pusher: create manifest",
-        state: { ...state, manifest: "exists", pusher: "created_manifest" },
-      });
-    }
-
-    if (
-      state.pusher === "created_manifest" &&
-      state.blobLink === "none" &&
-      state.blobDB !== "deleted"
-    ) {
-      // Pusher creates blob link (only if blob record still exists)
-      // This could be "exists" or "marked" - pusher doesn't know it's marked!
-      transitions.push({
-        action: "Pusher: create blob link",
-        state: { ...state, blobLink: "exists", pusher: "created_link" },
-      });
-    }
-
-    if (state.pusher === "created_manifest" && state.blobDB === "deleted") {
-      // Pusher fails because blob was deleted
-      transitions.push({
-        action: "Pusher: fail (blob deleted)",
-        state: { ...state, pusher: "failed" },
-      });
-    }
-
-    return transitions;
+const naiveGC = entity<RegistryState>({
+  'GC: mark blob for deletion': (s) => {
+    when(s.gc === 'idle' && s.blobDB === 'exists')
+    s.blobDB = 'marked'
+    s.gc = 'marked_blob'
   },
+  'GC: delete blob from S3': (s) => {
+    when(s.gc === 'marked_blob' && s.blobS3 === 'exists')
+    // NAIVE: doesn't re-check for links!
+    s.blobS3 = 'deleted'
+    s.gc = 'deleted_s3'
+  },
+  'GC: delete blob from DB': (s) => {
+    when(s.gc === 'deleted_s3' && s.blobDB === 'marked')
+    s.blobDB = 'deleted'
+    s.gc = 'deleted_db'
+  },
+})
 
-  invariants: registryInvariants,
-};
+const naivePusher = entity<RegistryState>({
+  'Pusher: create manifest': (s) => {
+    when(s.pusher === 'idle' && s.manifest === 'none')
+    s.manifest = 'exists'
+    s.pusher = 'created_manifest'
+  },
+  'Pusher: create blob link': (s) => {
+    when(s.pusher === 'created_manifest' && s.blobLink === 'none' && s.blobDB !== 'deleted')
+    // This could be "exists" or "marked" - pusher doesn't know it's marked!
+    s.blobLink = 'exists'
+    s.pusher = 'created_link'
+  },
+  'Pusher: fail (blob deleted)': (s) => {
+    when(s.pusher === 'created_manifest' && s.blobDB === 'deleted')
+    s.pusher = 'failed'
+  },
+})
 
-run("Model 1: NAIVE GC (no re-check for links after marking)", naiveGCModel, {
-  maxDepth: 15,
-  formatState: formatRegistry,
-});
+run(
+  'Model 1: NAIVE GC (no re-check for links after marking)',
+  actorModel({
+    init: () => [initialState],
+    actions: compose(naiveGC, naivePusher),
+    invariants: registryInvariants,
+  }),
+  {maxDepth: 15, formatState: formatRegistry},
+)
 
 // =============================================================================
 // Model 2: Safe GC (pusher rejects marked blobs)
 // =============================================================================
 
-const safeGCModel: Model<RegistryState> = {
-  ...naiveGCModel,
-
-  next: (state) => {
-    const transitions: Transition<RegistryState>[] = [];
-
-    // =========================================================================
-    // GC Worker transitions (SAFE version)
-    // =========================================================================
-
-    if (state.gc === "idle" && state.blobDB === "exists") {
-      // GC marks blob for deletion
-      transitions.push({
-        action: "GC: mark blob for deletion",
-        state: { ...state, blobDB: "marked", gc: "marked_blob" },
-      });
-    }
-
-    if (state.gc === "marked_blob" && state.blobS3 === "exists") {
-      // SAFE: Check if a link appeared before deleting!
-      if (state.blobLink === "none") {
-        // No link, safe to delete
-        transitions.push({
-          action: "GC: delete blob from S3 (verified no links)",
-          state: { ...state, blobS3: "deleted", gc: "deleted_s3" },
-        });
-      } else {
-        // Link appeared! Abort GC, unmark the blob
-        transitions.push({
-          action: "GC: abort (link appeared)",
-          state: { ...state, blobDB: "exists", gc: "aborted" },
-        });
-      }
-    }
-
-    if (state.gc === "deleted_s3" && state.blobDB === "marked") {
-      // GC deletes blob record from DB
-      transitions.push({
-        action: "GC: delete blob from DB",
-        state: { ...state, blobDB: "deleted", gc: "deleted_db" },
-      });
-    }
-
-    // =========================================================================
-    // Pusher transitions (SAFE: reject linking to marked blobs)
-    // =========================================================================
-
-    if (state.pusher === "idle" && state.manifest === "none") {
-      transitions.push({
-        action: "Pusher: create manifest",
-        state: { ...state, manifest: "exists", pusher: "created_manifest" },
-      });
-    }
-
-    if (state.pusher === "created_manifest" && state.blobLink === "none") {
-      if (state.blobDB === "exists") {
-        // Only link to blobs that are NOT marked for deletion
-        transitions.push({
-          action: "Pusher: create blob link",
-          state: { ...state, blobLink: "exists", pusher: "created_link" },
-        });
-      } else {
-        // Blob is marked or deleted - fail
-        transitions.push({
-          action: "Pusher: fail (blob marked/deleted)",
-          state: { ...state, pusher: "failed" },
-        });
-      }
-    }
-
-    return transitions;
+const safeGC = entity<RegistryState>({
+  'GC: mark blob for deletion': (s) => {
+    when(s.gc === 'idle' && s.blobDB === 'exists')
+    s.blobDB = 'marked'
+    s.gc = 'marked_blob'
   },
-};
+  'GC: delete blob from S3 (verified no links)': (s) => {
+    when(s.gc === 'marked_blob' && s.blobS3 === 'exists' && s.blobLink === 'none')
+    s.blobS3 = 'deleted'
+    s.gc = 'deleted_s3'
+  },
+  'GC: abort (link appeared)': (s) => {
+    when(s.gc === 'marked_blob' && s.blobLink === 'exists')
+    s.blobDB = 'exists'
+    s.gc = 'aborted'
+  },
+  'GC: delete blob from DB': (s) => {
+    when(s.gc === 'deleted_s3' && s.blobDB === 'marked')
+    s.blobDB = 'deleted'
+    s.gc = 'deleted_db'
+  },
+})
 
-run("Model 2: SAFE GC (pusher rejects marked blobs)", safeGCModel, {
-  maxDepth: 15,
-  formatState: formatRegistry,
-});
+const safePusher = entity<RegistryState>({
+  'Pusher: create manifest': (s) => {
+    when(s.pusher === 'idle' && s.manifest === 'none')
+    s.manifest = 'exists'
+    s.pusher = 'created_manifest'
+  },
+  'Pusher: create blob link': (s) => {
+    // SAFE: Only link to blobs that are NOT marked for deletion
+    when(s.pusher === 'created_manifest' && s.blobLink === 'none' && s.blobDB === 'exists')
+    s.blobLink = 'exists'
+    s.pusher = 'created_link'
+  },
+  'Pusher: fail (blob marked/deleted)': (s) => {
+    when(s.pusher === 'created_manifest' && s.blobLink === 'none' && s.blobDB !== 'exists')
+    s.pusher = 'failed'
+  },
+})
+
+run(
+  'Model 2: SAFE GC (pusher rejects marked blobs)',
+  actorModel({
+    init: () => [initialState],
+    actions: compose(safeGC, safePusher),
+    invariants: registryInvariants,
+  }),
+  {maxDepth: 15, formatState: formatRegistry},
+)
 
 // =============================================================================
 // Model 3: Still buggy - TOCTOU between check and delete
 // =============================================================================
 
-// This models what happens if the "check for links" and "delete from S3"
-// are separate operations that can be interleaved
-
 type GCPhaseTOCTOU =
-  | "idle"
-  | "marked_blob"
-  | "checked_no_links" // checked, no links found
-  | "deleted_s3"
-  | "deleted_db"
-  | "aborted";
+  | 'idle'
+  | 'marked_blob'
+  | 'checked_no_links' // checked, no links found
+  | 'deleted_s3'
+  | 'deleted_db'
+  | 'aborted'
 
 interface RegistryStateTOCTOU {
-  blobDB: BlobDBState;
-  blobS3: BlobS3State;
-  manifest: ManifestState;
-  blobLink: BlobLinkState;
-  gc: GCPhaseTOCTOU;
-  pusher: PusherPhase;
+  blobDB: BlobDBState
+  blobS3: BlobS3State
+  manifest: ManifestState
+  blobLink: BlobLinkState
+  gc: GCPhaseTOCTOU
+  pusher: PusherPhase
 }
 
 const formatRegistryTOCTOU = (s: RegistryStateTOCTOU) =>
@@ -298,343 +216,207 @@ const formatRegistryTOCTOU = (s: RegistryStateTOCTOU) =>
     `  blobDB: ${s.blobDB.padEnd(8)} blobS3: ${s.blobS3.padEnd(8)}`,
     `  manifest: ${s.manifest.padEnd(6)} blobLink: ${s.blobLink}`,
     `  gc: ${s.gc.padEnd(16)} pusher: ${s.pusher}`,
-  ].join("\n");
+  ].join('\n')
 
-const toctouGCModel: Model<RegistryStateTOCTOU> = {
-  init: () => [
-    {
-      blobDB: "exists",
-      blobS3: "exists",
-      manifest: "none",
-      blobLink: "none",
-      gc: "idle",
-      pusher: "idle",
-    },
-  ],
-
-  next: (state) => {
-    const transitions: Transition<RegistryStateTOCTOU>[] = [];
-
-    // =========================================================================
-    // GC Worker with TOCTOU vulnerability
-    // =========================================================================
-
-    if (state.gc === "idle" && state.blobDB === "exists") {
-      transitions.push({
-        action: "GC: mark blob for deletion",
-        state: { ...state, blobDB: "marked", gc: "marked_blob" },
-      });
-    }
-
-    if (state.gc === "marked_blob") {
-      // Check for links (separate step!)
-      if (state.blobLink === "none") {
-        transitions.push({
-          action: "GC: check for links (none found)",
-          state: { ...state, gc: "checked_no_links" },
-        });
-      } else {
-        transitions.push({
-          action: "GC: check for links (found, abort)",
-          state: { ...state, blobDB: "exists", gc: "aborted" },
-        });
-      }
-    }
-
-    if (state.gc === "checked_no_links" && state.blobS3 === "exists") {
-      // Delete from S3 (but link might have appeared since check!)
-      transitions.push({
-        action: "GC: delete blob from S3",
-        state: { ...state, blobS3: "deleted", gc: "deleted_s3" },
-      });
-    }
-
-    if (state.gc === "deleted_s3" && state.blobDB === "marked") {
-      transitions.push({
-        action: "GC: delete blob from DB",
-        state: { ...state, blobDB: "deleted", gc: "deleted_db" },
-      });
-    }
-
-    // =========================================================================
-    // Pusher transitions
-    // =========================================================================
-
-    if (state.pusher === "idle" && state.manifest === "none") {
-      transitions.push({
-        action: "Pusher: create manifest",
-        state: { ...state, manifest: "exists", pusher: "created_manifest" },
-      });
-    }
-
-    if (
-      state.pusher === "created_manifest" &&
-      state.blobLink === "none" &&
-      state.blobDB !== "deleted"
-    ) {
-      transitions.push({
-        action: "Pusher: create blob link",
-        state: { ...state, blobLink: "exists", pusher: "created_link" },
-      });
-    }
-
-    if (state.pusher === "created_manifest" && state.blobDB === "deleted") {
-      transitions.push({
-        action: "Pusher: fail (blob deleted)",
-        state: { ...state, pusher: "failed" },
-      });
-    }
-
-    return transitions;
+const toctouGC = entity<RegistryStateTOCTOU>({
+  'GC: mark blob for deletion': (s) => {
+    when(s.gc === 'idle' && s.blobDB === 'exists')
+    s.blobDB = 'marked'
+    s.gc = 'marked_blob'
   },
+  'GC: check for links (none found)': (s) => {
+    when(s.gc === 'marked_blob' && s.blobLink === 'none')
+    s.gc = 'checked_no_links'
+  },
+  'GC: check for links (found, abort)': (s) => {
+    when(s.gc === 'marked_blob' && s.blobLink === 'exists')
+    s.blobDB = 'exists'
+    s.gc = 'aborted'
+  },
+  'GC: delete blob from S3': (s) => {
+    // TOCTOU: link might have appeared since check!
+    when(s.gc === 'checked_no_links' && s.blobS3 === 'exists')
+    s.blobS3 = 'deleted'
+    s.gc = 'deleted_s3'
+  },
+  'GC: delete blob from DB': (s) => {
+    when(s.gc === 'deleted_s3' && s.blobDB === 'marked')
+    s.blobDB = 'deleted'
+    s.gc = 'deleted_db'
+  },
+})
 
-  invariants: [
-    {
-      name: "no dangling blob links (S3 data exists)",
-      check: (state) => {
-        if (state.blobLink === "exists") {
-          return state.blobS3 === "exists";
-        }
-        return true;
-      },
-    },
-    {
-      name: "no dangling blob links (DB record exists)",
-      check: (state) => {
-        if (state.blobLink === "exists") {
-          return state.blobDB !== "deleted";
-        }
-        return true;
-      },
-    },
-  ],
-};
+const toctouPusher = entity<RegistryStateTOCTOU>({
+  'Pusher: create manifest': (s) => {
+    when(s.pusher === 'idle' && s.manifest === 'none')
+    s.manifest = 'exists'
+    s.pusher = 'created_manifest'
+  },
+  'Pusher: create blob link': (s) => {
+    when(s.pusher === 'created_manifest' && s.blobLink === 'none' && s.blobDB !== 'deleted')
+    s.blobLink = 'exists'
+    s.pusher = 'created_link'
+  },
+  'Pusher: fail (blob deleted)': (s) => {
+    when(s.pusher === 'created_manifest' && s.blobDB === 'deleted')
+    s.pusher = 'failed'
+  },
+})
 
-run("Model 3: TOCTOU BUG (check and delete not atomic)", toctouGCModel, {
-  maxDepth: 15,
-  formatState: formatRegistryTOCTOU,
-});
+run(
+  'Model 3: TOCTOU BUG (check and delete not atomic)',
+  actorModel({
+    init: () => [{...initialState, gc: 'idle' as GCPhaseTOCTOU}],
+    actions: compose(toctouGC, toctouPusher),
+    invariants: [
+      {
+        name: 'no dangling blob links (S3 data exists)',
+        check: (s: RegistryStateTOCTOU) => (s.blobLink === 'exists' ? s.blobS3 === 'exists' : true),
+      },
+      {
+        name: 'no dangling blob links (DB record exists)',
+        check: (s: RegistryStateTOCTOU) => (s.blobLink === 'exists' ? s.blobDB !== 'deleted' : true),
+      },
+    ],
+  }),
+  {maxDepth: 15, formatState: formatRegistryTOCTOU},
+)
 
 // =============================================================================
 // Model 4: Fixed with database transaction / lock
 // =============================================================================
 
-// The fix: pusher must acquire a lock on the blob before creating a link,
-// and GC must hold the lock while checking + deleting
+type GCPhaseLocked = 'idle' | 'marked_blob' | 'acquired_lock' | 'deleted_s3' | 'deleted_db' | 'aborted'
 
-type GCPhaseLocked =
-  | "idle"
-  | "marked_blob"
-  | "acquired_lock" // holding lock
-  | "deleted_s3"
-  | "deleted_db"
-  | "waiting_lock" // waiting for lock
-  | "aborted";
-
-type PusherPhaseLocked =
-  | "idle"
-  | "created_manifest"
-  | "acquired_lock" // holding lock on blob
-  | "created_link"
-  | "failed"
-  | "waiting_lock";
+type PusherPhaseLocked = 'idle' | 'created_manifest' | 'acquired_lock' | 'created_link' | 'failed'
 
 interface RegistryStateLocked {
-  blobDB: BlobDBState;
-  blobS3: BlobS3State;
-  manifest: ManifestState;
-  blobLink: BlobLinkState;
-  gc: GCPhaseLocked;
-  pusher: PusherPhaseLocked;
-  lockHolder: "none" | "gc" | "pusher";
+  blobDB: BlobDBState
+  blobS3: BlobS3State
+  manifest: ManifestState
+  blobLink: BlobLinkState
+  gc: GCPhaseLocked
+  pusher: PusherPhaseLocked
+  lockHolder: 'none' | 'gc' | 'pusher'
 }
 
 const formatRegistryLocked = (s: RegistryStateLocked) =>
   [
-    `  blobDB: ${s.blobDB.padEnd(8)} blobS3: ${s.blobS3.padEnd(8)} lock: ${
-      s.lockHolder
-    }`,
+    `  blobDB: ${s.blobDB.padEnd(8)} blobS3: ${s.blobS3.padEnd(8)} lock: ${s.lockHolder}`,
     `  manifest: ${s.manifest.padEnd(6)} blobLink: ${s.blobLink}`,
     `  gc: ${s.gc.padEnd(14)} pusher: ${s.pusher}`,
-  ].join("\n");
+  ].join('\n')
 
-const lockedGCModel: Model<RegistryStateLocked> = {
-  init: () => [
-    {
-      blobDB: "exists",
-      blobS3: "exists",
-      manifest: "none",
-      blobLink: "none",
-      gc: "idle",
-      pusher: "idle",
-      lockHolder: "none",
-    },
-  ],
-
-  next: (state) => {
-    const transitions: Transition<RegistryStateLocked>[] = [];
-
-    // =========================================================================
-    // GC Worker with locking
-    // =========================================================================
-
-    if (state.gc === "idle" && state.blobDB === "exists") {
-      transitions.push({
-        action: "GC: mark blob for deletion",
-        state: { ...state, blobDB: "marked", gc: "marked_blob" },
-      });
-    }
-
-    if (state.gc === "marked_blob") {
-      if (state.lockHolder === "none") {
-        // Acquire lock and check for links atomically
-        if (state.blobLink === "none") {
-          transitions.push({
-            action: "GC: acquire lock (no links, proceeding)",
-            state: { ...state, gc: "acquired_lock", lockHolder: "gc" },
-          });
-        } else {
-          transitions.push({
-            action: "GC: found link, abort",
-            state: { ...state, blobDB: "exists", gc: "aborted" },
-          });
-        }
-      }
-      // If lock is held by pusher, GC waits (modeled by not having a transition)
-    }
-
-    if (
-      state.gc === "acquired_lock" &&
-      state.blobS3 === "exists" &&
-      state.lockHolder === "gc"
-    ) {
-      transitions.push({
-        action: "GC: delete blob from S3 (holding lock)",
-        state: { ...state, blobS3: "deleted", gc: "deleted_s3" },
-      });
-    }
-
-    if (
-      state.gc === "deleted_s3" &&
-      state.blobDB === "marked" &&
-      state.lockHolder === "gc"
-    ) {
-      // Delete from DB and release lock
-      transitions.push({
-        action: "GC: delete blob from DB, release lock",
-        state: {
-          ...state,
-          blobDB: "deleted",
-          gc: "deleted_db",
-          lockHolder: "none",
-        },
-      });
-    }
-
-    // =========================================================================
-    // Pusher with locking
-    // =========================================================================
-
-    if (state.pusher === "idle" && state.manifest === "none") {
-      transitions.push({
-        action: "Pusher: create manifest",
-        state: { ...state, manifest: "exists", pusher: "created_manifest" },
-      });
-    }
-
-    if (state.pusher === "created_manifest" && state.blobLink === "none") {
-      if (state.blobDB === "deleted") {
-        transitions.push({
-          action: "Pusher: fail (blob deleted)",
-          state: { ...state, pusher: "failed" },
-        });
-      } else if (state.lockHolder === "none") {
-        // Acquire lock on blob before creating link
-        transitions.push({
-          action: "Pusher: acquire lock on blob",
-          state: { ...state, pusher: "acquired_lock", lockHolder: "pusher" },
-        });
-      }
-      // If GC holds lock, pusher waits
-    }
-
-    if (
-      state.pusher === "acquired_lock" &&
-      state.lockHolder === "pusher" &&
-      state.blobLink === "none"
-    ) {
-      if (state.blobDB === "deleted" || state.blobS3 === "deleted") {
-        // Blob was deleted, fail and release lock
-        transitions.push({
-          action: "Pusher: fail (blob deleted), release lock",
-          state: { ...state, pusher: "failed", lockHolder: "none" },
-        });
-      } else {
-        // Create link and release lock
-        transitions.push({
-          action: "Pusher: create blob link, release lock",
-          state: {
-            ...state,
-            blobLink: "exists",
-            pusher: "created_link",
-            lockHolder: "none",
-          },
-        });
-      }
-    }
-
-    return transitions;
+const lockedGC = entity<RegistryStateLocked>({
+  'GC: mark blob for deletion': (s) => {
+    when(s.gc === 'idle' && s.blobDB === 'exists')
+    s.blobDB = 'marked'
+    s.gc = 'marked_blob'
   },
+  'GC: acquire lock (no links, proceeding)': (s) => {
+    when(s.gc === 'marked_blob' && s.lockHolder === 'none' && s.blobLink === 'none')
+    s.gc = 'acquired_lock'
+    s.lockHolder = 'gc'
+  },
+  'GC: found link, abort': (s) => {
+    when(s.gc === 'marked_blob' && s.blobLink === 'exists')
+    s.blobDB = 'exists'
+    s.gc = 'aborted'
+  },
+  'GC: delete blob from S3 (holding lock)': (s) => {
+    when(s.gc === 'acquired_lock' && s.blobS3 === 'exists' && s.lockHolder === 'gc')
+    s.blobS3 = 'deleted'
+    s.gc = 'deleted_s3'
+  },
+  'GC: delete blob from DB, release lock': (s) => {
+    when(s.gc === 'deleted_s3' && s.blobDB === 'marked' && s.lockHolder === 'gc')
+    s.blobDB = 'deleted'
+    s.gc = 'deleted_db'
+    s.lockHolder = 'none'
+  },
+})
 
-  invariants: [
-    {
-      name: "no dangling blob links (S3 data exists)",
-      check: (state) => {
-        if (state.blobLink === "exists") {
-          return state.blobS3 === "exists";
-        }
-        return true;
-      },
-    },
-    {
-      name: "no dangling blob links (DB record exists)",
-      check: (state) => {
-        if (state.blobLink === "exists") {
-          return state.blobDB !== "deleted";
-        }
-        return true;
-      },
-    },
-    {
-      name: "lock holder consistency",
-      check: (state) => {
-        if (state.lockHolder === "gc") {
-          return state.gc === "acquired_lock" || state.gc === "deleted_s3";
-        }
-        if (state.lockHolder === "pusher") {
-          return state.pusher === "acquired_lock";
-        }
-        return true;
-      },
-    },
-  ],
-};
+const lockedPusher = entity<RegistryStateLocked>({
+  'Pusher: create manifest': (s) => {
+    when(s.pusher === 'idle' && s.manifest === 'none')
+    s.manifest = 'exists'
+    s.pusher = 'created_manifest'
+  },
+  'Pusher: fail (blob deleted)': (s) => {
+    when(s.pusher === 'created_manifest' && s.blobLink === 'none' && s.blobDB === 'deleted')
+    s.pusher = 'failed'
+  },
+  'Pusher: acquire lock on blob': (s) => {
+    when(s.pusher === 'created_manifest' && s.blobLink === 'none' && s.blobDB !== 'deleted' && s.lockHolder === 'none')
+    s.pusher = 'acquired_lock'
+    s.lockHolder = 'pusher'
+  },
+  'Pusher: fail (blob deleted), release lock': (s) => {
+    when(
+      s.pusher === 'acquired_lock' && s.lockHolder === 'pusher' && (s.blobDB === 'deleted' || s.blobS3 === 'deleted'),
+    )
+    s.pusher = 'failed'
+    s.lockHolder = 'none'
+  },
+  'Pusher: create blob link, release lock': (s) => {
+    when(
+      s.pusher === 'acquired_lock' &&
+        s.lockHolder === 'pusher' &&
+        s.blobLink === 'none' &&
+        s.blobDB !== 'deleted' &&
+        s.blobS3 === 'exists',
+    )
+    s.blobLink = 'exists'
+    s.pusher = 'created_link'
+    s.lockHolder = 'none'
+  },
+})
 
 run(
-  "Model 4: FIXED with lock (pusher acquires lock before linking)",
-  lockedGCModel,
-  {
-    maxDepth: 15,
-    formatState: formatRegistryLocked,
-  }
-);
+  'Model 4: FIXED with lock (pusher acquires lock before linking)',
+  actorModel({
+    init: () => [
+      {
+        blobDB: 'exists' as BlobDBState,
+        blobS3: 'exists' as BlobS3State,
+        manifest: 'none' as ManifestState,
+        blobLink: 'none' as BlobLinkState,
+        gc: 'idle' as GCPhaseLocked,
+        pusher: 'idle' as PusherPhaseLocked,
+        lockHolder: 'none' as const,
+      },
+    ],
+    actions: compose(lockedGC, lockedPusher),
+    invariants: [
+      {
+        name: 'no dangling blob links (S3 data exists)',
+        check: (s: RegistryStateLocked) => (s.blobLink === 'exists' ? s.blobS3 === 'exists' : true),
+      },
+      {
+        name: 'no dangling blob links (DB record exists)',
+        check: (s: RegistryStateLocked) => (s.blobLink === 'exists' ? s.blobDB !== 'deleted' : true),
+      },
+      {
+        name: 'lock holder consistency',
+        check: (s: RegistryStateLocked) => {
+          if (s.lockHolder === 'gc') {
+            return s.gc === 'acquired_lock' || s.gc === 'deleted_s3'
+          }
+          if (s.lockHolder === 'pusher') {
+            return s.pusher === 'acquired_lock'
+          }
+          return true
+        },
+      },
+    ],
+  }),
+  {maxDepth: 15, formatState: formatRegistryLocked},
+)
 
-console.log("=".repeat(70));
-console.log("Summary:");
-console.log(
-  "  Model 1 (Naive):   Race condition - GC deletes blob after link created"
-);
-console.log("  Model 2 (Safe):    Fixed by pusher rejecting marked blobs");
-console.log("  Model 3 (TOCTOU):  Still buggy - check and delete not atomic");
-console.log("  Model 4 (Locked):  Fixed with proper locking");
-console.log("=".repeat(70));
+console.log('='.repeat(70))
+console.log('Summary:')
+console.log('  Model 1 (Naive):   Race condition - GC deletes blob after link created')
+console.log('  Model 2 (Safe):    Fixed by pusher rejecting marked blobs')
+console.log('  Model 3 (TOCTOU):  Still buggy - check and delete not atomic')
+console.log('  Model 4 (Locked):  Fixed with proper locking')
+console.log('='.repeat(70))
