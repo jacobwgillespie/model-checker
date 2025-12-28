@@ -432,10 +432,18 @@ export function formatTrace<S>(
     } else {
       lines.push(`  ↓ ${step.action}`)
     }
-    lines.push(formatState(step.state))
+    lines.push(indent(2, formatState(step.state)))
   }
 
   return lines.join('\n')
+}
+
+function indent(depth: number, message: string): string {
+  const indent = ' '.repeat(depth)
+  return message
+    .split('\n')
+    .map((line) => indent + line)
+    .join('\n')
 }
 
 /**

@@ -46,13 +46,6 @@ interface RegistryState {
   pusher: PusherPhase
 }
 
-const formatRegistry = (s: RegistryState) =>
-  [
-    `  blobDB: ${s.blobDB.padEnd(8)} blobS3: ${s.blobS3.padEnd(8)}`,
-    `  manifest: ${s.manifest.padEnd(6)} blobLink: ${s.blobLink}`,
-    `  gc: ${s.gc.padEnd(12)} pusher: ${s.pusher}`,
-  ].join('\n')
-
 const registryInvariants = [
   {
     // CRITICAL: If a blob link exists, the S3 data must exist!
@@ -132,7 +125,7 @@ run(
     actions: compose(naiveGC, naivePusher),
     invariants: registryInvariants,
   }),
-  {maxDepth: 15, formatState: formatRegistry},
+  {maxDepth: 15},
 )
 
 // =============================================================================
@@ -187,7 +180,7 @@ run(
     actions: compose(safeGC, safePusher),
     invariants: registryInvariants,
   }),
-  {maxDepth: 15, formatState: formatRegistry},
+  {maxDepth: 15},
 )
 
 // =============================================================================
@@ -210,13 +203,6 @@ interface RegistryStateTOCTOU {
   gc: GCPhaseTOCTOU
   pusher: PusherPhase
 }
-
-const formatRegistryTOCTOU = (s: RegistryStateTOCTOU) =>
-  [
-    `  blobDB: ${s.blobDB.padEnd(8)} blobS3: ${s.blobS3.padEnd(8)}`,
-    `  manifest: ${s.manifest.padEnd(6)} blobLink: ${s.blobLink}`,
-    `  gc: ${s.gc.padEnd(16)} pusher: ${s.pusher}`,
-  ].join('\n')
 
 const toctouGC = entity<RegistryStateTOCTOU>({
   'GC: mark blob for deletion': (s) => {
@@ -279,7 +265,7 @@ run(
       },
     ],
   }),
-  {maxDepth: 15, formatState: formatRegistryTOCTOU},
+  {maxDepth: 15},
 )
 
 // =============================================================================
@@ -299,13 +285,6 @@ interface RegistryStateLocked {
   pusher: PusherPhaseLocked
   lockHolder: 'none' | 'gc' | 'pusher'
 }
-
-const formatRegistryLocked = (s: RegistryStateLocked) =>
-  [
-    `  blobDB: ${s.blobDB.padEnd(8)} blobS3: ${s.blobS3.padEnd(8)} lock: ${s.lockHolder}`,
-    `  manifest: ${s.manifest.padEnd(6)} blobLink: ${s.blobLink}`,
-    `  gc: ${s.gc.padEnd(14)} pusher: ${s.pusher}`,
-  ].join('\n')
 
 const lockedGC = entity<RegistryStateLocked>({
   'GC: mark blob for deletion': (s) => {
@@ -410,7 +389,7 @@ run(
       },
     ],
   }),
-  {maxDepth: 15, formatState: formatRegistryLocked},
+  {maxDepth: 15},
 )
 
 console.log('='.repeat(70))
