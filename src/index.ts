@@ -84,6 +84,10 @@ class GuardFailed extends Error {
 /** Current non-determinism context (set during next() execution) */
 let currentNonDet: NonDet | null = null
 
+/** Batch operation state - allows multiple ops to happen atomically */
+let batchDepth = 0
+let batchWouldYield = false
+
 class NonDet {
   private path: number[] = []
   private points: number[] = []
@@ -163,6 +167,45 @@ export function oneOf<T extends unknown[]>(values: T): T[number] {
 export function when(condition: boolean): asserts condition {
   if (!condition) {
     throw new GuardFailed()
+  }
+}
+
+/**
+ * Execute multiple operations as a single atomic step.
+ *
+ * Normally, every shared state read/write is a yield point where other processes
+ * can interleave. `batch()` groups multiple operations so they happen atomically
+ * from other processes' perspective.
+ *
+ * - Operations inside batch still log to opLog for consistent replay
+ * - Operations still increment the operation counter
+ * - But yield only happens ONCE at the end of the batch (if any op would have yielded)
+ * - Nested batches are no-ops (only outermost batch controls yielding)
+ *
+ * @example
+ * // Without batch: yields twice (read + write)
+ * const old = s.value
+ * s.value = old + 1
+ *
+ * // With batch: yields once (atomic read-modify-write)
+ * batch(() => {
+ *   const old = s.value
+ *   s.value = old + 1
+ * })
+ */
+export function batch(fn: () => void): void {
+  batchDepth++
+  if (batchDepth === 1) {
+    batchWouldYield = false
+  }
+
+  try {
+    fn()
+  } finally {
+    batchDepth--
+    if (batchDepth === 0 && batchWouldYield) {
+      throw new YieldPoint()
+    }
   }
 }
 
@@ -603,7 +646,12 @@ function runWithYieldPoints<S extends object, L extends Record<string, unknown>>
 
       // Should we yield BEFORE this read?
       if (operationCount > targetPc) {
-        throw new YieldPoint()
+        if (batchDepth > 0) {
+          // In a batch - defer yield until batch ends
+          batchWouldYield = true
+        } else {
+          throw new YieldPoint()
+        }
       }
 
       // Operations 1..targetPc-1: replay using logged values
@@ -613,7 +661,7 @@ function runWithYieldPoints<S extends object, L extends Record<string, unknown>>
         return loggedValue
       }
 
-      // New operation (operationCount === targetPc or first time): use live value
+      // New operation: use live value
       const liveValue = Reflect.get(target, prop, receiver)
       newOpLog.push({value: liveValue})
       return liveValue
@@ -629,7 +677,12 @@ function runWithYieldPoints<S extends object, L extends Record<string, unknown>>
 
       // Should we yield AFTER this write?
       if (operationCount > targetPc) {
-        throw new YieldPoint()
+        if (batchDepth > 0) {
+          // In a batch - defer yield until batch ends
+          batchWouldYield = true
+        } else {
+          throw new YieldPoint()
+        }
       }
 
       return true
@@ -923,15 +976,18 @@ export function eventualValue<K extends string, T>(key: K, initial: T): Eventual
       return state[key].current
     },
     write<S extends Record<K, EventualValueState<T>>>(state: S, value: T): void {
-      // Read-modify-write at top level to trigger proxy yield on the write
-      // (nested property writes like state[key].pending = x don't trigger proxy)
-      const ev = state[key] // triggers read yield
-      state[key] = {...ev, pending: value} // triggers write yield
+      // Use batch to make read-modify-write atomic (single yield)
+      batch(() => {
+        const ev = state[key]
+        state[key] = {...ev, pending: value}
+      })
     },
     sync<S extends Record<K, EventualValueState<T>>>(state: S): void {
-      // Same pattern: read-modify-write at top level
-      const ev = state[key] // triggers read yield
-      state[key] = {...ev, current: ev.pending} // triggers write yield
+      // Use batch to make read-modify-write atomic (single yield)
+      batch(() => {
+        const ev = state[key]
+        state[key] = {...ev, current: ev.pending}
+      })
     },
   }
 }
