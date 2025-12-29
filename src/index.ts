@@ -832,3 +832,120 @@ export function processEntityModel<S extends object, P extends Record<string, Pr
       : undefined,
   }
 }
+
+// =============================================================================
+// Eventual consistency helpers
+// =============================================================================
+
+/**
+ * Shape of an eventually-consistent value in state
+ */
+export interface EventualValueState<T> {
+  /** The committed/visible value (what reads see) */
+  current: T
+  /** The pending value (what writes update) */
+  pending: T
+}
+
+/**
+ * An eventually-consistent value accessor.
+ * Reads come from `current`, writes go to `pending`.
+ * Use `eventualReplicator` to create a process that syncs pending → current.
+ */
+export interface EventualValue<K extends string, T> {
+  /** The key in state where this value lives */
+  readonly key: K
+  /** Initial state for this value */
+  readonly initial: EventualValueState<T>
+  /** Read the current (committed) value */
+  read<S extends Record<K, EventualValueState<T>>>(state: S): T
+  /** Write to the pending value */
+  write<S extends Record<K, EventualValueState<T>>>(state: S, value: T): void
+  /** Sync pending to current (used by replicator) */
+  sync<S extends Record<K, EventualValueState<T>>>(state: S): void
+}
+
+/**
+ * Create an eventually-consistent value.
+ *
+ * This models a value where writes don't immediately become visible to readers.
+ * Reads return the `current` value, writes update the `pending` value.
+ * A replicator process (created with `eventualReplicator`) copies pending → current.
+ *
+ * @param key - The key in state where this value will live
+ * @param initial - The initial value
+ *
+ * @example
+ * const userCount = eventualValue('userCount', 0)
+ *
+ * interface State {
+ *   userCount: EventualValueState<number>
+ * }
+ *
+ * const worker = process<State>()({
+ *   actions: {
+ *     increment: (s) => {
+ *       const count = userCount.read(s)     // reads current
+ *       userCount.write(s, count + 1)       // writes to pending
+ *       done()
+ *     }
+ *   }
+ * })
+ *
+ * const replicator = eventualReplicator([userCount])
+ *
+ * processEntityModel({
+ *   init: { userCount: userCount.initial },
+ *   processes: { worker, replicator },
+ *   invariants: [...]
+ * })
+ */
+export function eventualValue<K extends string, T>(key: K, initial: T): EventualValue<K, T> {
+  return {
+    key,
+    initial: {current: initial, pending: initial},
+    read<S extends Record<K, EventualValueState<T>>>(state: S): T {
+      return state[key].current
+    },
+    write<S extends Record<K, EventualValueState<T>>>(state: S, value: T): void {
+      state[key].pending = value
+    },
+    sync<S extends Record<K, EventualValueState<T>>>(state: S): void {
+      state[key].current = state[key].pending
+    },
+  }
+}
+
+/**
+ * Create a replicator process that syncs eventual values.
+ *
+ * The replicator has one action per eventual value that copies pending → current.
+ * The model checker will explore all possible interleavings of writes and syncs.
+ *
+ * @param values - Array of eventual values to replicate
+ *
+ * @example
+ * const userCount = eventualValue('userCount', 0)
+ * const orderTotal = eventualValue('orderTotal', 0)
+ *
+ * const replicator = eventualReplicator([userCount, orderTotal])
+ * // Creates a process with actions: sync_userCount, sync_orderTotal
+ */
+// biome-ignore lint/suspicious/noExplicitAny: EventualValue types vary
+export function eventualReplicator<S extends object>(
+  values: EventualValue<any, any>[],
+): ProcessEntityDef<S, Record<string, never>> {
+  const actions: Record<string, (state: S) => void> = {}
+
+  for (const ev of values) {
+    actions[`sync_${ev.key}`] = (state: S) => {
+      // biome-ignore lint/suspicious/noExplicitAny: state contains EventualValueState for the key
+      ev.sync(state as any)
+    }
+  }
+
+  return {
+    local: {},
+    actions,
+  }
+}
