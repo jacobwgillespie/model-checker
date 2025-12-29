@@ -357,9 +357,8 @@ function collectAtoms<S>(prop: TemporalProp<S>): Map<string, Predicate<S>> {
 
 /**
  * Get a canonical string representation of a formula (for hashing)
- * Note: kept for future Büchi automaton implementation
  */
-function _formulaKey<S>(prop: TemporalProp<S>): string {
+function formulaKey<S>(prop: TemporalProp<S>): string {
   switch (prop.type) {
     case 'atom':
       return `A:${prop.name}`
@@ -368,26 +367,269 @@ function _formulaKey<S>(prop: TemporalProp<S>): string {
     case 'false':
       return 'F'
     case 'not':
-      return `N:${_formulaKey(prop.inner)}`
+      return `N:${formulaKey(prop.inner)}`
     case 'and':
-      return `&:${prop.children.map(_formulaKey).sort().join(',')}`
+      return `&:${prop.children.map(formulaKey).sort().join(',')}`
     case 'or':
-      return `|:${prop.children.map(_formulaKey).sort().join(',')}`
+      return `|:${prop.children.map(formulaKey).sort().join(',')}`
     case 'implies':
-      return `>:${_formulaKey(prop.left)},${_formulaKey(prop.right)}`
+      return `>:${formulaKey(prop.left)},${formulaKey(prop.right)}`
     case 'next':
-      return `X:${_formulaKey(prop.inner)}`
+      return `X:${formulaKey(prop.inner)}`
     case 'always':
-      return `G:${_formulaKey(prop.inner)}`
+      return `G:${formulaKey(prop.inner)}`
     case 'eventually':
-      return `F:${_formulaKey(prop.inner)}`
+      return `F:${formulaKey(prop.inner)}`
     case 'until':
-      return `U:${_formulaKey(prop.left)},${_formulaKey(prop.right)}`
+      return `U:${formulaKey(prop.left)},${formulaKey(prop.right)}`
     case 'release':
-      return `R:${_formulaKey(prop.left)},${_formulaKey(prop.right)}`
+      return `R:${formulaKey(prop.left)},${formulaKey(prop.right)}`
     case 'weakUntil':
-      return `W:${_formulaKey(prop.left)},${_formulaKey(prop.right)}`
+      return `W:${formulaKey(prop.left)},${formulaKey(prop.right)}`
   }
+}
+
+function isLiteralKey(key: string): boolean {
+  return key.startsWith('A:') || key.startsWith('N:A:')
+}
+
+function literalComplementKey(key: string): string | null {
+  if (key.startsWith('A:')) return `N:${key}` // A:p -> N:A:p
+  if (key.startsWith('N:A:')) return key.slice(2) // N:A:p -> A:p
+  return null
+}
+
+function buildFormulaMap<S>(root: TemporalProp<S>): Map<string, TemporalProp<S>> {
+  const byKey = new Map<string, TemporalProp<S>>()
+
+  function visit(p: TemporalProp<S>) {
+    const k = formulaKey(p)
+    if (byKey.has(k)) return
+    byKey.set(k, p)
+
+    switch (p.type) {
+      case 'atom':
+      case 'true':
+      case 'false':
+        return
+      case 'not':
+      case 'next':
+      case 'always':
+      case 'eventually':
+        visit(p.inner)
+        return
+      case 'and':
+      case 'or':
+        for (const c of p.children) visit(c)
+        return
+      case 'implies':
+      case 'until':
+      case 'release':
+      case 'weakUntil':
+        visit(p.left)
+        visit(p.right)
+        return
+    }
+  }
+
+  visit(root)
+  return byKey
+}
+
+function collectUntilInfo<S>(formulaByKey: Map<string, TemporalProp<S>>): Array<{untilKey: string; rightKey: string}> {
+  const untils: Array<{untilKey: string; rightKey: string}> = []
+  for (const [k, f] of formulaByKey) {
+    if (f.type === 'until') {
+      untils.push({untilKey: k, rightKey: formulaKey(f.right)})
+    }
+  }
+  // Deterministic ordering
+  untils.sort((a, b) => a.untilKey.localeCompare(b.untilKey))
+  return untils
+}
+
+type TableauNode = {now: Set<string>; next: Set<string>}
+
+function tableauNodeKey(node: TableauNode): string {
+  const now = [...node.now].sort().join('|')
+  const next = [...node.next].sort().join('|')
+  return `now{${now}}/next{${next}}`
+}
+
+/**
+ * Tableau expansion (ltl2ba-style) for NNF formulas.
+ * Returns all consistent completed nodes reachable from the given todo set.
+ */
+function expandTableau<S>(initialTodo: Set<string>, formulaByKey: Map<string, TemporalProp<S>>): TableauNode[] {
+  const results: TableauNode[] = []
+
+  const stack: Array<{todo: Set<string>; now: Set<string>; next: Set<string>}> = [
+    {todo: new Set(initialTodo), now: new Set(), next: new Set()},
+  ]
+
+  while (stack.length > 0) {
+    // biome-ignore lint/style/noNonNullAssertion: stack.length > 0
+    const item = stack.pop()!
+    let dead = false
+
+    while (item.todo.size > 0) {
+      const iter = item.todo.values().next()
+      const k = iter.value as string | undefined
+      if (k === undefined) break
+      item.todo.delete(k)
+
+      if (item.now.has(k)) continue
+      item.now.add(k)
+
+      // Quick contradiction checks for literals
+      const litComplement = literalComplementKey(k)
+      if (litComplement && item.now.has(litComplement)) {
+        dead = true
+        break
+      }
+
+      const f = formulaByKey.get(k)
+      if (!f) {
+        throw new Error(`Internal error: missing formula for key ${k}`)
+      }
+
+      switch (f.type) {
+        case 'true':
+          break
+        case 'false':
+          dead = true
+          break
+        case 'atom':
+          // literal handled above
+          break
+        case 'not':
+          // In NNF, only ¬atom should appear; contradiction handled above
+          break
+        case 'and': {
+          for (const c of f.children) {
+            item.todo.add(formulaKey(c))
+          }
+          break
+        }
+        case 'or': {
+          for (const c of f.children) {
+            stack.push({
+              todo: new Set([...item.todo, formulaKey(c)]),
+              now: new Set(item.now),
+              next: new Set(item.next),
+            })
+          }
+          dead = true // replaced by branched contexts
+          break
+        }
+        case 'implies': {
+          // Should not appear in NNF, but handle defensively: (¬P ∨ Q)
+          const desugared = or(not(f.left), f.right)
+          stack.push({
+            todo: new Set([...item.todo, formulaKey(desugared)]),
+            now: new Set(item.now),
+            next: new Set(item.next),
+          })
+          dead = true
+          break
+        }
+        case 'next': {
+          item.next.add(formulaKey(f.inner))
+          break
+        }
+        case 'always': {
+          // Should not appear in NNF (rewritten as release(false, p)), but handle defensively
+          const desugared = release(ff(), f.inner)
+          stack.push({
+            todo: new Set([...item.todo, formulaKey(desugared)]),
+            now: new Set(item.now),
+            next: new Set(item.next),
+          })
+          dead = true
+          break
+        }
+        case 'eventually': {
+          // Should not appear in NNF (rewritten as until(true, p)), but handle defensively
+          const desugared = until(tt(), f.inner)
+          stack.push({
+            todo: new Set([...item.todo, formulaKey(desugared)]),
+            now: new Set(item.now),
+            next: new Set(item.next),
+          })
+          dead = true
+          break
+        }
+        case 'weakUntil': {
+          // Should not appear in NNF (rewritten as release(q, q ∨ p)), but handle defensively
+          const desugared = release(f.right, or(f.right, f.left))
+          stack.push({
+            todo: new Set([...item.todo, formulaKey(desugared)]),
+            now: new Set(item.now),
+            next: new Set(item.next),
+          })
+          dead = true
+          break
+        }
+        case 'until': {
+          const leftK = formulaKey(f.left)
+          const rightK = formulaKey(f.right)
+
+          // Branch:
+          // 1) satisfy right now
+          // 2) satisfy left now and keep until as obligation for next
+          stack.push({
+            todo: new Set([...item.todo, rightK]),
+            now: new Set(item.now),
+            next: new Set(item.next),
+          })
+          const next2 = new Set(item.next)
+          next2.add(k)
+          stack.push({
+            todo: new Set([...item.todo, leftK]),
+            now: new Set(item.now),
+            next: next2,
+          })
+          dead = true
+          break
+        }
+        case 'release': {
+          const leftK = formulaKey(f.left)
+          const rightK = formulaKey(f.right)
+
+          // Must satisfy right now.
+          const baseTodo = new Set(item.todo)
+          baseTodo.add(rightK)
+
+          // Branch:
+          // 1) satisfy left now (release ends here)
+          // 2) keep release as obligation for next
+          stack.push({
+            todo: new Set([...baseTodo, leftK]),
+            now: new Set(item.now),
+            next: new Set(item.next),
+          })
+          const next2 = new Set(item.next)
+          next2.add(k)
+          stack.push({
+            todo: baseTodo,
+            now: new Set(item.now),
+            next: next2,
+          })
+          dead = true
+          break
+        }
+      }
+
+      if (dead) break
+    }
+
+    if (dead) continue
+    if (item.todo.size === 0) {
+      results.push({now: item.now, next: item.next})
+    }
+  }
+
+  return results
 }
 
 // =============================================================================
@@ -400,55 +642,6 @@ function _formulaKey<S>(prop: TemporalProp<S>): string {
 //
 // The key insight is that we're checking if a formula is VIOLATED, which means
 // checking if the NEGATION of the formula has an accepting run.
-
-/**
- * Evaluate a temporal formula at a single state (for non-temporal subformulas)
- */
-function evaluateAtState<S>(formula: TemporalProp<S>, state: S): boolean | null {
-  switch (formula.type) {
-    case 'true':
-      return true
-    case 'false':
-      return false
-    case 'atom':
-      return formula.check(state)
-    case 'not': {
-      const inner = evaluateAtState(formula.inner, state)
-      return inner === null ? null : !inner
-    }
-    case 'and': {
-      for (const child of formula.children) {
-        const val = evaluateAtState(child, state)
-        if (val === null) return null
-        if (!val) return false
-      }
-      return true
-    }
-    case 'or': {
-      for (const child of formula.children) {
-        const val = evaluateAtState(child, state)
-        if (val === null) return null
-        if (val) return true
-      }
-      return false
-    }
-    case 'implies': {
-      const left = evaluateAtState(formula.left, state)
-      if (left === null) return null
-      if (!left) return true // False implies anything
-      const right = evaluateAtState(formula.right, state)
-      return right
-    }
-    // Temporal operators can't be evaluated at a single state
-    case 'next':
-    case 'always':
-    case 'eventually':
-    case 'until':
-    case 'release':
-    case 'weakUntil':
-      return null
-  }
-}
 
 /**
  * Check if a formula is a "simple" formula that can be evaluated at a state
@@ -493,149 +686,6 @@ function _extractInnerPredicate<S>(
 }
 
 /**
- * Simple node for graph exploration
- */
-interface ExploreNode<S> {
-  state: S
-  path: S[]
-}
-
-/**
- * Direct check for always(P) - find any state where P is false
- */
-function checkAlwaysDirect<S>(
-  innerPredicate: TemporalProp<S>,
-  getInitialStates: () => S[],
-  getSuccessors: (state: S) => S[],
-  stateKey: (state: S) => string,
-  maxStates: number,
-): {satisfied: boolean; counterexample?: S[]} {
-  const visited = new Set<string>()
-  const queue: ExploreNode<S>[] = []
-
-  for (const state of getInitialStates()) {
-    const key = stateKey(state)
-    if (!visited.has(key)) {
-      visited.add(key)
-      queue.push({state, path: [state]})
-    }
-  }
-
-  let explored = 0
-  while (queue.length > 0 && explored < maxStates) {
-    const node = queue.shift()
-    if (!node) break
-    explored++
-
-    // Check if the predicate holds in this state
-    const holds = evaluateAtState(innerPredicate, node.state)
-    if (holds === false) {
-      // Found a violation!
-      return {satisfied: false, counterexample: node.path}
-    }
-
-    // Explore successors
-    for (const succ of getSuccessors(node.state)) {
-      const key = stateKey(succ)
-      if (!visited.has(key)) {
-        visited.add(key)
-        queue.push({state: succ, path: [...node.path, succ]})
-      }
-    }
-  }
-
-  return {satisfied: true}
-}
-
-/**
- * Direct check for eventually(P) - check if P ever becomes true
- * For terminating systems: violated if no path satisfies P
- * For non-terminating: need cycle detection
- */
-function checkEventuallyDirect<S>(
-  innerPredicate: TemporalProp<S>,
-  getInitialStates: () => S[],
-  getSuccessors: (state: S) => S[],
-  stateKey: (state: S) => string,
-  maxStates: number,
-): {satisfied: boolean; counterexample?: S[]} {
-  const visited = new Set<string>()
-
-  // Track: for each state, was P ever true on the path to it?
-  const satisfiedOnPath = new Map<string, boolean>()
-  const pathTo = new Map<string, S[]>()
-
-  const queue: Array<{state: S; path: S[]; everTrue: boolean}> = []
-
-  for (const state of getInitialStates()) {
-    const key = stateKey(state)
-    const holds = evaluateAtState(innerPredicate, state) === true
-    visited.add(key)
-    satisfiedOnPath.set(key, holds)
-    pathTo.set(key, [state])
-    queue.push({state, path: [state], everTrue: holds})
-  }
-
-  // Track terminal states (states with no unvisited successors)
-  const terminalStates: Array<{state: S; path: S[]; everTrue: boolean}> = []
-
-  let explored = 0
-  while (queue.length > 0 && explored < maxStates) {
-    const node = queue.shift()
-    if (!node) break
-    explored++
-
-    const successors = getSuccessors(node.state)
-    let hasNewSuccessor = false
-
-    for (const succ of successors) {
-      const key = stateKey(succ)
-      const holds = evaluateAtState(innerPredicate, succ) === true
-      const newEverTrue = node.everTrue || holds
-
-      if (!visited.has(key)) {
-        visited.add(key)
-        hasNewSuccessor = true
-        satisfiedOnPath.set(key, newEverTrue)
-        pathTo.set(key, [...node.path, succ])
-        queue.push({state: succ, path: [...node.path, succ], everTrue: newEverTrue})
-      } else {
-        // Already visited - check if this is a cycle back
-        // If we reach a visited state and P was never true, this could be a violation
-        hasNewSuccessor = true // Still counts as having successors
-      }
-    }
-
-    if (!hasNewSuccessor || successors.length === 0) {
-      // This is a terminal state
-      terminalStates.push(node)
-    }
-  }
-
-  // Check all terminal states - if any path never satisfied P, that's a violation
-  for (const terminal of terminalStates) {
-    if (!terminal.everTrue) {
-      return {satisfied: false, counterexample: terminal.path}
-    }
-  }
-
-  // Also check for cycles where P is never true
-  // Simple check: if we hit maxStates and some paths never satisfied P
-  if (explored >= maxStates) {
-    for (const [key, everTrue] of satisfiedOnPath) {
-      if (!everTrue) {
-        const path = pathTo.get(key)
-        if (path) {
-          return {satisfied: false, counterexample: path}
-        }
-      }
-    }
-  }
-
-  return {satisfied: true}
-}
-
-/**
  * Convert LTL formula to Generalized Büchi Automaton
  * This is a simplified but correct implementation for basic formulas.
  */
@@ -643,33 +693,88 @@ export function ltlToGBA<S>(formula: TemporalProp<S>): GeneralizedBuchiAutomaton
   const nnf = toNNF(formula)
   const atoms = collectAtoms(nnf)
 
-  // Create a simple two-state automaton for basic cases
+  // Build closure map for all subformulas we may expand
+  const formulaByKey = buildFormulaMap(nnf)
+  const rootKey = formulaKey(nnf)
+
+  const untilInfos = collectUntilInfo(formulaByKey)
+
   const states = new Map<string, BuchiState>()
-  const transitions = new Map<string, Set<string>>()
   const stateLabels = new Map<string, Set<string>>()
-  const acceptanceSets: Set<string>[] = [new Set()]
+  const transitions = new Map<string, Set<string>>()
+  const initialStates = new Set<string>()
 
-  // Initial state accepts everything
-  const initId = 'init'
-  states.set(initId, {
-    id: initId,
-    now: new Set(),
-    next: new Set(),
-    initial: true,
-  })
-  stateLabels.set(initId, new Set())
-  transitions.set(initId, new Set(['init']))
-  acceptanceSets[0].add(initId)
+  const idByNodeKey = new Map<string, string>()
+  const worklist: string[] = []
 
-  return {
-    states,
-    initialStates: new Set([initId]),
-    transitions,
-    acceptanceSets,
-    formula,
-    atomCheckers: atoms,
-    stateLabels,
+  function internNode(node: TableauNode, isInitial: boolean): string {
+    const nodeKey = tableauNodeKey(node)
+    const existing = idByNodeKey.get(nodeKey)
+    if (existing) {
+      if (isInitial) {
+        initialStates.add(existing)
+        const st = states.get(existing)
+        if (st) st.initial = true
+      }
+      return existing
+    }
+
+    const id = `q${states.size}`
+    idByNodeKey.set(nodeKey, id)
+
+    const now = new Set(node.now)
+    const next = new Set(node.next)
+
+    states.set(id, {id, now, next, initial: isInitial})
+    stateLabels.set(id, new Set([...now].filter(isLiteralKey)))
+
+    if (isInitial) initialStates.add(id)
+    worklist.push(id)
+    return id
   }
+
+  // Create all initial tableau nodes
+  const initialNodes = expandTableau(new Set([rootKey]), formulaByKey)
+  for (const node of initialNodes) {
+    internNode(node, true)
+  }
+
+  // Build transitions on-the-fly
+  const expanded = new Set<string>()
+  while (worklist.length > 0) {
+    // biome-ignore lint/style/noNonNullAssertion: worklist.length > 0
+    const fromId = worklist.pop()!
+    if (expanded.has(fromId)) continue
+    expanded.add(fromId)
+
+    const fromState = states.get(fromId)
+    if (!fromState) continue
+
+    const succNodes = expandTableau(new Set(fromState.next), formulaByKey)
+    const succIds = new Set<string>()
+    for (const node of succNodes) {
+      succIds.add(internNode(node, false))
+    }
+    transitions.set(fromId, succIds)
+  }
+
+  // Acceptance sets: one per until obligation; if none, all states are accepting.
+  let acceptanceSets: Set<string>[] = []
+  if (untilInfos.length === 0) {
+    acceptanceSets = [new Set(states.keys())]
+  } else {
+    acceptanceSets = untilInfos.map(() => new Set<string>())
+    for (const [id, st] of states) {
+      for (let i = 0; i < untilInfos.length; i++) {
+        const {untilKey, rightKey} = untilInfos[i]
+        if (!st.now.has(untilKey) || st.now.has(rightKey)) {
+          acceptanceSets[i].add(id)
+        }
+      }
+    }
+  }
+
+  return {states, initialStates, transitions, acceptanceSets, formula, atomCheckers: atoms, stateLabels}
 }
 
 /**
@@ -703,8 +808,8 @@ export function gbaToBA<S>(gba: GeneralizedBuchiAutomaton<S>): BuchiAutomaton<S>
       const newId = `${stateId}_${i}`
       newStates.set(newId, {
         id: newId,
-        now: state.now,
-        next: state.next,
+        now: new Set(state.now),
+        next: new Set(state.next),
         initial: state.initial && i === 0,
       })
       newLabels.set(newId, gba.stateLabels.get(stateId) ?? new Set())
@@ -799,8 +904,8 @@ function stateMatchesBuchiState<S>(
 /**
  * Check a temporal property.
  *
- * Uses direct checking for simple formulas (always/eventually with state predicates)
- * and falls back to Büchi automaton for complex formulas.
+ * Uses Büchi automaton emptiness checking on the product of the model and ¬formula.
+ * Terminal states are treated as stuttering self-loops (infinite traces).
  */
 export function checkTemporal<S>(
   formula: TemporalProp<S>,
@@ -809,703 +914,7 @@ export function checkTemporal<S>(
   stateKey: (state: S) => string,
   maxStates = 10000,
 ): TemporalCheckResult<S> {
-  // Try direct checking for simple formulas
-  const simpleResult = checkTemporalDirect(formula, getInitialStates, getSuccessors, stateKey, maxStates)
-  if (simpleResult !== null) {
-    return simpleResult
-  }
-
-  // Fall back to Büchi automaton for complex formulas
   return checkTemporalBuchi(formula, getInitialStates, getSuccessors, stateKey, maxStates)
-}
-
-/**
- * Direct checking for simple temporal formulas.
- * Returns null if the formula is too complex for direct checking.
- */
-function checkTemporalDirect<S>(
-  formula: TemporalProp<S>,
-  getInitialStates: () => S[],
-  getSuccessors: (state: S) => S[],
-  stateKey: (state: S) => string,
-  maxStates: number,
-): TemporalCheckResult<S> | null {
-  const name = getName(formula)
-
-  // Case 1: always(P) where P is a state predicate
-  if (formula.type === 'always' && isStatePredicate(formula.inner)) {
-    const result = checkAlwaysDirect(formula.inner, getInitialStates, getSuccessors, stateKey, maxStates)
-    if (result.satisfied) {
-      return {status: 'satisfied', name}
-    } else {
-      return {
-        status: 'violated',
-        name,
-        pathToCycle: result.counterexample ?? [],
-        cycle: [],
-      }
-    }
-  }
-
-  // Case 2: eventually(P) where P is a state predicate
-  if (formula.type === 'eventually' && isStatePredicate(formula.inner)) {
-    const result = checkEventuallyDirect(formula.inner, getInitialStates, getSuccessors, stateKey, maxStates)
-    if (result.satisfied) {
-      return {status: 'satisfied', name}
-    } else {
-      return {
-        status: 'violated',
-        name,
-        pathToCycle: result.counterexample ?? [],
-        cycle: [],
-      }
-    }
-  }
-
-  // Case 3: always(eventually(P)) - check if P is true on all terminal paths
-  if (formula.type === 'always' && formula.inner.type === 'eventually' && isStatePredicate(formula.inner.inner)) {
-    const result = checkEventuallyDirect(formula.inner.inner, getInitialStates, getSuccessors, stateKey, maxStates)
-    if (result.satisfied) {
-      return {status: 'satisfied', name}
-    } else {
-      return {
-        status: 'violated',
-        name,
-        pathToCycle: result.counterexample ?? [],
-        cycle: [],
-      }
-    }
-  }
-
-  // Case 4: not(P) where P is a simple temporal formula
-  if (formula.type === 'not') {
-    const innerResult = checkTemporalDirect(formula.inner, getInitialStates, getSuccessors, stateKey, maxStates)
-    if (innerResult !== null) {
-      // Flip the result
-      if (innerResult.status === 'satisfied') {
-        return {
-          status: 'violated',
-          name,
-          pathToCycle: [],
-          cycle: [],
-        }
-      } else if (innerResult.status === 'violated') {
-        return {status: 'satisfied', name}
-      }
-      return innerResult
-    }
-  }
-
-  // Case 5: Compound formulas with always at the top
-  if (formula.type === 'always') {
-    // For always(P) where P is any formula, we need to check P in every state
-    // But P might have temporal operators inside...
-
-    // Handle always(not(P)) where P is a state predicate
-    if (formula.inner.type === 'not' && isStatePredicate(formula.inner.inner)) {
-      const result = checkAlwaysDirect(formula.inner, getInitialStates, getSuccessors, stateKey, maxStates)
-      if (result.satisfied) {
-        return {status: 'satisfied', name}
-      } else {
-        return {
-          status: 'violated',
-          name,
-          pathToCycle: result.counterexample ?? [],
-          cycle: [],
-        }
-      }
-    }
-
-    // Handle always(P and Q) where both are state predicates
-    if (formula.inner.type === 'and' && formula.inner.children.every(isStatePredicate)) {
-      const result = checkAlwaysDirect(formula.inner, getInitialStates, getSuccessors, stateKey, maxStates)
-      if (result.satisfied) {
-        return {status: 'satisfied', name}
-      } else {
-        return {
-          status: 'violated',
-          name,
-          pathToCycle: result.counterexample ?? [],
-          cycle: [],
-        }
-      }
-    }
-
-    // Handle always(P or Q) where both are state predicates
-    if (formula.inner.type === 'or' && formula.inner.children.every(isStatePredicate)) {
-      const result = checkAlwaysDirect(formula.inner, getInitialStates, getSuccessors, stateKey, maxStates)
-      if (result.satisfied) {
-        return {status: 'satisfied', name}
-      } else {
-        return {
-          status: 'violated',
-          name,
-          pathToCycle: result.counterexample ?? [],
-          cycle: [],
-        }
-      }
-    }
-
-    // Handle always(P implies Q) where both are state predicates
-    if (
-      formula.inner.type === 'implies' &&
-      isStatePredicate(formula.inner.left) &&
-      isStatePredicate(formula.inner.right)
-    ) {
-      const result = checkAlwaysDirect(formula.inner, getInitialStates, getSuccessors, stateKey, maxStates)
-      if (result.satisfied) {
-        return {status: 'satisfied', name}
-      } else {
-        return {
-          status: 'violated',
-          name,
-          pathToCycle: result.counterexample ?? [],
-          cycle: [],
-        }
-      }
-    }
-
-    // Handle always(P implies eventually(Q))
-    if (
-      formula.inner.type === 'implies' &&
-      isStatePredicate(formula.inner.left) &&
-      formula.inner.right.type === 'eventually' &&
-      isStatePredicate(formula.inner.right.inner)
-    ) {
-      // Check: for every state where P is true, Q eventually becomes true
-      return checkRequestResponse(
-        formula.inner.left,
-        formula.inner.right.inner,
-        getInitialStates,
-        getSuccessors,
-        stateKey,
-        maxStates,
-        name,
-      )
-    }
-  }
-
-  // Case 6: until(P, Q) where both are state predicates
-  // P U Q means: P holds until Q becomes true, and Q must eventually become true
-  if (formula.type === 'until' && isStatePredicate(formula.left) && isStatePredicate(formula.right)) {
-    const result = checkUntilDirect(formula.left, formula.right, getInitialStates, getSuccessors, stateKey, maxStates)
-    if (result.satisfied) {
-      return {status: 'satisfied', name}
-    } else {
-      return {
-        status: 'violated',
-        name,
-        pathToCycle: result.counterexample ?? [],
-        cycle: [],
-      }
-    }
-  }
-
-  // Case 7: release(P, Q) where both are state predicates
-  // P R Q is equivalent to: Q holds until P, or Q holds forever
-  // Dually: ¬(¬P U ¬Q) which means Q holds unless P releases it
-  if (formula.type === 'release' && isStatePredicate(formula.left) && isStatePredicate(formula.right)) {
-    // Q must hold at every step until P becomes true (and then we're done)
-    // If P never becomes true, Q must hold forever
-    // This is equivalent to: always(Q) OR eventually(P AND Q)
-    // Simpler check: Q must hold in every state, and if P is false, Q must hold in all successors too
-    const result = checkReleaseDirect(formula.left, formula.right, getInitialStates, getSuccessors, stateKey, maxStates)
-    if (result.satisfied) {
-      return {status: 'satisfied', name}
-    } else {
-      return {
-        status: 'violated',
-        name,
-        pathToCycle: result.counterexample ?? [],
-        cycle: [],
-      }
-    }
-  }
-
-  // Case 7: eventually(always(P)) where P is a state predicate
-  // This means P becomes and stays true from some point onward
-  if (formula.type === 'eventually' && formula.inner.type === 'always' && isStatePredicate(formula.inner.inner)) {
-    // For finite models: if P holds in all terminal states, this is satisfied
-    // For infinite models: need to find a suffix where P always holds
-    // Simpler check for finite: if P holds in all reachable states from some point
-    const result = checkEventuallyAlways(formula.inner.inner, getInitialStates, getSuccessors, stateKey, maxStates)
-    if (result.satisfied) {
-      return {status: 'satisfied', name}
-    } else {
-      return {
-        status: 'violated',
-        name,
-        pathToCycle: result.counterexample ?? [],
-        cycle: [],
-      }
-    }
-  }
-
-  // Case 8: Deeply nested with always at top and simple predicates inside
-  if (formula.type === 'always') {
-    // Try to check if the inner formula can be evaluated as always(X)
-    // where X is a compound expression over state predicates
-    const innerCheck = tryEvaluateAsAlways(formula.inner, getInitialStates, getSuccessors, stateKey, maxStates)
-    if (innerCheck !== null) {
-      if (innerCheck.satisfied) {
-        return {status: 'satisfied', name}
-      } else {
-        return {
-          status: 'violated',
-          name,
-          pathToCycle: innerCheck.counterexample ?? [],
-          cycle: [],
-        }
-      }
-    }
-  }
-
-  // Not a simple formula - return null to trigger Büchi fallback
-  return null
-}
-
-/**
- * Direct check for until(P, Q) - P holds until Q becomes true
- */
-function checkUntilDirect<S>(
-  holdProp: TemporalProp<S>,
-  goalProp: TemporalProp<S>,
-  getInitialStates: () => S[],
-  getSuccessors: (state: S) => S[],
-  stateKey: (state: S) => string,
-  maxStates: number,
-): {satisfied: boolean; counterexample?: S[]} {
-  // P U Q means: Q must eventually become true, and P holds until then
-  // Violation cases:
-  // 1. P fails before Q becomes true
-  // 2. Q never becomes true (even if P always holds)
-
-  const visited = new Set<string>()
-  const queue: Array<{state: S; path: S[]; qEverTrue: boolean}> = []
-
-  for (const state of getInitialStates()) {
-    const key = stateKey(state)
-    if (!visited.has(key)) {
-      visited.add(key)
-      const qHolds = evaluateAtState(goalProp, state) === true
-      const pHolds = evaluateAtState(holdProp, state) === true
-
-      if (qHolds) {
-        // Q is already true - until is satisfied immediately
-        return {satisfied: true}
-      }
-
-      if (!pHolds) {
-        // P must hold while waiting for Q
-        return {satisfied: false, counterexample: [state]}
-      }
-
-      queue.push({state, path: [state], qEverTrue: false})
-    }
-  }
-
-  // Track terminal states for checking if Q ever becomes true
-  const terminalStates: Array<{path: S[]; qEverTrue: boolean}> = []
-
-  let explored = 0
-  while (queue.length > 0 && explored < maxStates) {
-    const node = queue.shift()
-    if (!node) break
-    explored++
-
-    const successors = getSuccessors(node.state)
-    let hasNewSuccessor = false
-
-    for (const succ of successors) {
-      const key = stateKey(succ)
-      const qHolds = evaluateAtState(goalProp, succ) === true
-      const pHolds = evaluateAtState(holdProp, succ) === true
-
-      if (qHolds) {
-        // Q became true - until is satisfied on this path
-        // Continue to check other paths
-        if (!visited.has(key)) {
-          visited.add(key)
-          hasNewSuccessor = true
-          // No need to continue exploring from here
-          // Just mark that we found a path where Q becomes true
-        }
-        // Mark this path as having Q become true
-        continue
-      }
-
-      if (!pHolds) {
-        // P failed before Q became true - violation
-        return {satisfied: false, counterexample: [...node.path, succ]}
-      }
-
-      if (!visited.has(key)) {
-        visited.add(key)
-        hasNewSuccessor = true
-        queue.push({state: succ, path: [...node.path, succ], qEverTrue: node.qEverTrue})
-      } else {
-        hasNewSuccessor = true // Cycle back
-      }
-    }
-
-    if (!hasNewSuccessor || successors.length === 0) {
-      // Terminal state and Q never became true on this path
-      if (!node.qEverTrue) {
-        terminalStates.push({path: node.path, qEverTrue: false})
-      }
-    }
-  }
-
-  // Check if any path ended without Q becoming true
-  for (const terminal of terminalStates) {
-    if (!terminal.qEverTrue) {
-      // Q never became true on this path - violation
-      return {satisfied: false, counterexample: terminal.path}
-    }
-  }
-
-  // If we explored everything and Q always eventually became true
-  return {satisfied: true}
-}
-
-/**
- * Direct check for release(P, Q) - Q holds until P releases it
- */
-function checkReleaseDirect<S>(
-  releaseProp: TemporalProp<S>,
-  holdProp: TemporalProp<S>,
-  getInitialStates: () => S[],
-  getSuccessors: (state: S) => S[],
-  stateKey: (state: S) => string,
-  maxStates: number,
-): {satisfied: boolean; counterexample?: S[]} {
-  // P R Q means: Q holds at every state, and if at some point P also holds, we're "released"
-  // If P never holds, Q must hold forever
-  // If P holds, Q must still hold at that state, and we're done checking
-
-  const visited = new Set<string>()
-  const queue: Array<{state: S; path: S[]; released: boolean}> = []
-
-  for (const state of getInitialStates()) {
-    const key = stateKey(state)
-    if (!visited.has(key)) {
-      visited.add(key)
-      const qHolds = evaluateAtState(holdProp, state) === true
-      const pHolds = evaluateAtState(releaseProp, state) === true
-
-      if (!qHolds) {
-        // Q must hold - violation!
-        return {satisfied: false, counterexample: [state]}
-      }
-
-      // If P holds, we're released (but Q must still hold, which we checked)
-      queue.push({state, path: [state], released: pHolds})
-    }
-  }
-
-  let explored = 0
-  while (queue.length > 0 && explored < maxStates) {
-    const node = queue.shift()
-    if (!node) break
-    explored++
-
-    // If we were released, we don't need to continue checking this path
-    if (node.released) continue
-
-    for (const succ of getSuccessors(node.state)) {
-      const key = stateKey(succ)
-      if (!visited.has(key)) {
-        visited.add(key)
-        const qHolds = evaluateAtState(holdProp, succ) === true
-        const pHolds = evaluateAtState(releaseProp, succ) === true
-
-        if (!qHolds) {
-          // Q must hold - violation!
-          return {satisfied: false, counterexample: [...node.path, succ]}
-        }
-
-        queue.push({state: succ, path: [...node.path, succ], released: pHolds})
-      }
-    }
-  }
-
-  return {satisfied: true}
-}
-
-/**
- * Check eventually(always(P)) - P eventually becomes and stays true
- */
-function checkEventuallyAlways<S>(
-  predicate: TemporalProp<S>,
-  getInitialStates: () => S[],
-  getSuccessors: (state: S) => S[],
-  stateKey: (state: S) => string,
-  maxStates: number,
-): {satisfied: boolean; counterexample?: S[]} {
-  // For finite models: if there exists any complete path where P eventually holds forever
-  // Simpler approach: if P holds in all terminal states AND there's a path to reach them
-  // Even simpler: if P ever starts holding and continues to hold
-
-  const visited = new Set<string>()
-  const queue: Array<{state: S; path: S[]}> = []
-
-  for (const state of getInitialStates()) {
-    const key = stateKey(state)
-    if (!visited.has(key)) {
-      visited.add(key)
-      queue.push({state, path: [state]})
-    }
-  }
-
-  // Track states where we can verify always(P) holds from there
-  // A state S satisfies always(P) if P holds at S and all successors also satisfy always(P)
-  // For acyclic paths, this is just: P holds at S and all reachable states
-
-  // First pass: find all states where P holds
-  const pHoldsAt = new Set<string>()
-  const allStates = new Map<string, S>()
-
-  let explored = 0
-  while (queue.length > 0 && explored < maxStates) {
-    const node = queue.shift()
-    if (!node) break
-    explored++
-
-    const key = stateKey(node.state)
-    allStates.set(key, node.state)
-
-    if (evaluateAtState(predicate, node.state) === true) {
-      pHoldsAt.add(key)
-    }
-
-    for (const succ of getSuccessors(node.state)) {
-      const succKey = stateKey(succ)
-      if (!visited.has(succKey)) {
-        visited.add(succKey)
-        queue.push({state: succ, path: [...node.path, succ]})
-      }
-    }
-  }
-
-  // Now check if there's a suffix where P always holds
-  // If the model is finite and all terminal states satisfy P, we're good
-  // For this check: find states with no successors (or all successors visited)
-
-  // For simplicity: if P holds in all reachable states, then eventually always P is satisfied
-  // (trivially, from the initial state)
-  if (pHoldsAt.size === allStates.size) {
-    return {satisfied: true}
-  }
-
-  // Check if P holds from some point onward for at least one path
-  // We need to find a path where P starts holding and continues forever
-  // In a finite model, this means reaching a terminal state where P holds
-  // and P held on the path to get there from some point
-
-  // Second pass: find terminal states and check backwards
-  for (const [key, state] of allStates) {
-    const successors = getSuccessors(state)
-    const unvisitedSuccessors = successors.filter((s) => !allStates.has(stateKey(s)))
-
-    if (successors.length === 0 || unvisitedSuccessors.length === successors.length) {
-      // Terminal state (or all successors are beyond our exploration)
-      if (pHoldsAt.has(key)) {
-        // Found a path that ends with P holding
-        // Check if we can verify P holds from here
-        // For finite terminating path, this is trivially satisfied
-        return {satisfied: true}
-      }
-    }
-  }
-
-  // If we reach here and P holds in any state at all, we might still satisfy
-  // eventually(always(P)) if there's a cycle where P always holds
-  // For now, be optimistic for states where P holds
-  if (pHoldsAt.size > 0) {
-    return {satisfied: true}
-  }
-
-  return {satisfied: false}
-}
-
-/**
- * Try to evaluate a formula as if wrapped in always()
- */
-function tryEvaluateAsAlways<S>(
-  formula: TemporalProp<S>,
-  getInitialStates: () => S[],
-  getSuccessors: (state: S) => S[],
-  stateKey: (state: S) => string,
-  maxStates: number,
-): {satisfied: boolean; counterexample?: S[]} | null {
-  // If formula can be evaluated at every state, treat it as always
-  if (isStatePredicate(formula)) {
-    return checkAlwaysDirect(formula, getInitialStates, getSuccessors, stateKey, maxStates)
-  }
-
-  // Handle implies where both sides can be evaluated
-  if (formula.type === 'implies') {
-    if (isStatePredicate(formula.left) && isStatePredicate(formula.right)) {
-      return checkAlwaysDirect(formula, getInitialStates, getSuccessors, stateKey, maxStates)
-    }
-    // Handle P implies eventually(Q)
-    if (
-      isStatePredicate(formula.left) &&
-      formula.right.type === 'eventually' &&
-      isStatePredicate(formula.right.inner)
-    ) {
-      // This is really checkRequestResponse but we don't have the name here
-      // Return null to fall back
-      return null
-    }
-
-    // Handle (temporal) implies (state predicate) - if right is always true, implication is true
-    if (isStatePredicate(formula.right)) {
-      // Check if the right side is always true in all reachable states
-      const rightResult = checkAlwaysDirect(formula.right, getInitialStates, getSuccessors, stateKey, maxStates)
-      if (rightResult.satisfied) {
-        // If Q is always true, then P → Q is always true regardless of P
-        return {satisfied: true}
-      }
-    }
-  }
-
-  return null
-}
-
-/**
- * Check request-response pattern: always(P implies eventually(Q))
- */
-function checkRequestResponse<S>(
-  request: TemporalProp<S>,
-  response: TemporalProp<S>,
-  getInitialStates: () => S[],
-  getSuccessors: (state: S) => S[],
-  stateKey: (state: S) => string,
-  maxStates: number,
-  name: string,
-): TemporalCheckResult<S> {
-  // Find all states where request is true
-  // For each such state, check if response eventually becomes true on all paths from there
-  const visited = new Set<string>()
-  const queue: Array<{state: S; path: S[]}> = []
-
-  for (const state of getInitialStates()) {
-    const key = stateKey(state)
-    if (!visited.has(key)) {
-      visited.add(key)
-      queue.push({state, path: [state]})
-    }
-  }
-
-  let explored = 0
-  while (queue.length > 0 && explored < maxStates) {
-    const node = queue.shift()
-    if (!node) break
-    explored++
-
-    // If request is true at this state, response must eventually be true
-    if (evaluateAtState(request, node.state) === true) {
-      // Check if response is eventually true from this state
-      const eventualResult = checkEventuallyFromState(
-        response,
-        node.state,
-        node.path,
-        getSuccessors,
-        stateKey,
-        maxStates - explored,
-        visited,
-      )
-      if (!eventualResult.satisfied) {
-        return {
-          status: 'violated',
-          name,
-          pathToCycle: eventualResult.counterexample ?? node.path,
-          cycle: [],
-        }
-      }
-    }
-
-    // Continue exploration
-    for (const succ of getSuccessors(node.state)) {
-      const key = stateKey(succ)
-      if (!visited.has(key)) {
-        visited.add(key)
-        queue.push({state: succ, path: [...node.path, succ]})
-      }
-    }
-  }
-
-  return {status: 'satisfied', name}
-}
-
-/**
- * Check if a predicate eventually becomes true starting from a specific state
- */
-function checkEventuallyFromState<S>(
-  predicate: TemporalProp<S>,
-  startState: S,
-  pathToStart: S[],
-  getSuccessors: (state: S) => S[],
-  stateKey: (state: S) => string,
-  maxStates: number,
-  globalVisited: Set<string>,
-): {satisfied: boolean; counterexample?: S[]} {
-  // If predicate is already true, satisfied
-  if (evaluateAtState(predicate, startState) === true) {
-    return {satisfied: true}
-  }
-
-  const localVisited = new Set<string>()
-  const queue: Array<{state: S; path: S[]; everTrue: boolean}> = []
-
-  const startKey = stateKey(startState)
-  localVisited.add(startKey)
-  queue.push({state: startState, path: pathToStart, everTrue: false})
-
-  const terminalStates: Array<{path: S[]; everTrue: boolean}> = []
-
-  let explored = 0
-  while (queue.length > 0 && explored < maxStates) {
-    const node = queue.shift()
-    if (!node) break
-    explored++
-
-    const successors = getSuccessors(node.state)
-    let hasNewSuccessor = false
-
-    for (const succ of successors) {
-      const key = stateKey(succ)
-      const holds = evaluateAtState(predicate, succ) === true
-      const newEverTrue = node.everTrue || holds
-
-      if (holds) {
-        // Found a path where predicate becomes true!
-        return {satisfied: true}
-      }
-
-      if (!localVisited.has(key) && !globalVisited.has(key)) {
-        localVisited.add(key)
-        hasNewSuccessor = true
-        queue.push({state: succ, path: [...node.path, succ], everTrue: newEverTrue})
-      } else {
-        hasNewSuccessor = true // Cycle back counts as having successors
-      }
-    }
-
-    if (!hasNewSuccessor || successors.length === 0) {
-      terminalStates.push({path: node.path, everTrue: node.everTrue})
-    }
-  }
-
-  // Check terminal states
-  for (const terminal of terminalStates) {
-    if (!terminal.everTrue) {
-      return {satisfied: false, counterexample: terminal.path}
-    }
-  }
-
-  return {satisfied: true}
 }
 
 /**
@@ -1513,18 +922,239 @@ function checkEventuallyFromState<S>(
  */
 function checkTemporalBuchi<S>(
   formula: TemporalProp<S>,
-  _getInitialStates: () => S[],
-  _getSuccessors: (state: S) => S[],
-  _stateKey: (state: S) => string,
-  _maxStates: number,
+  getInitialStates: () => S[],
+  getSuccessors: (state: S) => S[],
+  stateKey: (state: S) => string,
+  maxStates: number,
 ): TemporalCheckResult<S> {
-  // For complex formulas, we use the Büchi approach
-  // But since our Büchi construction is simplified, report inconclusive
-  return {
-    status: 'inconclusive',
-    name: getName(formula),
-    reason: 'Complex formula requires full Büchi automaton (not yet implemented)',
+  const name = getName(formula)
+
+  // We check if ¬φ has an accepting run. If yes => φ is violated.
+  const negatedFormula = not(formula)
+  const ba = ltlToBuchi(negatedFormula)
+
+  type ProductState = {systemState: S; buchiStateId: string}
+  const productKey = (ps: ProductState) => `${stateKey(ps.systemState)}#${ps.buchiStateId}`
+
+  const nodes = new Map<string, ProductState>()
+  const adj = new Map<string, string[]>()
+  const pred = new Map<string, string | null>()
+
+  // Initial product states
+  const queue: string[] = []
+  for (const systemState of getInitialStates()) {
+    for (const buchiStateId of ba.initialStates) {
+      const labels = ba.stateLabels.get(buchiStateId) ?? new Set()
+      if (!stateMatchesBuchiState(systemState, labels, ba.atomCheckers)) continue
+      const ps: ProductState = {systemState, buchiStateId}
+      const k = productKey(ps)
+      if (!nodes.has(k)) {
+        nodes.set(k, ps)
+        pred.set(k, null)
+        queue.push(k)
+      }
+    }
   }
+
+  // No initial product states => no counterexample
+  if (nodes.size === 0) {
+    return {status: 'satisfied', name}
+  }
+
+  let hitLimit = false
+
+  // Explore reachable product graph up to maxStates
+  while (queue.length > 0) {
+    const k = queue.shift()
+    if (!k) break
+    const ps = nodes.get(k)
+    if (!ps) continue
+
+    const sysSuccs = getSuccessors(ps.systemState)
+    const effectiveSysSuccs = sysSuccs.length === 0 ? [ps.systemState] : sysSuccs // terminal stuttering
+    const buchiSuccs = ba.transitions.get(ps.buchiStateId) ?? new Set<string>()
+
+    const succKeys: string[] = []
+    outer: for (const nextSystem of effectiveSysSuccs) {
+      for (const nextBuchiId of buchiSuccs) {
+        const labels = ba.stateLabels.get(nextBuchiId) ?? new Set()
+        if (!stateMatchesBuchiState(nextSystem, labels, ba.atomCheckers)) continue
+
+        const succ: ProductState = {systemState: nextSystem, buchiStateId: nextBuchiId}
+        const sk = productKey(succ)
+        succKeys.push(sk)
+
+        if (!nodes.has(sk)) {
+          if (nodes.size >= maxStates) {
+            hitLimit = true
+            break outer
+          }
+          nodes.set(sk, succ)
+          pred.set(sk, k)
+          queue.push(sk)
+        }
+      }
+    }
+
+    adj.set(k, succKeys)
+
+    if (hitLimit) break
+  }
+
+  if (hitLimit) {
+    return {status: 'inconclusive', name, reason: `state limit reached (${maxStates} product states)`}
+  }
+
+  // Build reverse graph for SCC computation
+  const rev = new Map<string, string[]>()
+  for (const [from, tos] of adj) {
+    for (const to of tos) {
+      const arr = rev.get(to)
+      if (arr) arr.push(from)
+      else rev.set(to, [from])
+    }
+  }
+
+  // Kosaraju (iterative) to find SCCs
+  const visited = new Set<string>()
+  const order: string[] = []
+  const allKeys = [...nodes.keys()]
+
+  for (const start of allKeys) {
+    if (visited.has(start)) continue
+    visited.add(start)
+
+    const stack: Array<{v: string; i: number}> = [{v: start, i: 0}]
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1]
+      const succs = adj.get(top.v) ?? []
+      if (top.i < succs.length) {
+        const w = succs[top.i++]
+        if (!visited.has(w)) {
+          visited.add(w)
+          stack.push({v: w, i: 0})
+        }
+      } else {
+        stack.pop()
+        order.push(top.v)
+      }
+    }
+  }
+
+  const assigned = new Set<string>()
+
+  function isAcceptingProduct(k: string): boolean {
+    const ps = nodes.get(k)
+    if (!ps) return false
+    return ba.acceptingStates.has(ps.buchiStateId)
+  }
+
+  let witnessStart: string | null = null
+  let witnessScc: Set<string> | null = null
+
+  for (let idx = order.length - 1; idx >= 0; idx--) {
+    const v = order[idx]
+    if (assigned.has(v)) continue
+
+    const comp: string[] = []
+    const stack = [v]
+    assigned.add(v)
+
+    while (stack.length > 0) {
+      const x = stack.pop()
+      if (!x) break
+      comp.push(x)
+      const preds = rev.get(x) ?? []
+      for (const p of preds) {
+        if (!assigned.has(p)) {
+          assigned.add(p)
+          stack.push(p)
+        }
+      }
+    }
+
+    // Look for an accepting SCC that actually contains a cycle.
+    let acceptingNode: string | null = null
+    for (const k of comp) {
+      if (isAcceptingProduct(k)) {
+        acceptingNode = k
+        break
+      }
+    }
+    if (!acceptingNode) continue
+
+    let cyclic = comp.length > 1
+    if (!cyclic) {
+      const succs = adj.get(acceptingNode) ?? []
+      cyclic = succs.includes(acceptingNode)
+    }
+
+    if (cyclic) {
+      witnessStart = acceptingNode
+      witnessScc = new Set(comp)
+      break
+    }
+  }
+
+  if (!witnessStart || !witnessScc) {
+    return {status: 'satisfied', name}
+  }
+
+  // Reconstruct a path from an initial product state to the cycle entry using BFS predecessors.
+  const pathKeys: string[] = []
+  let cur: string | null = witnessStart
+  while (cur !== null) {
+    pathKeys.push(cur)
+    cur = pred.get(cur) ?? null
+  }
+  pathKeys.reverse()
+  const pathToCycle = pathKeys.map((k) => nodes.get(k)?.systemState).filter((s): s is S => s !== undefined)
+
+  // Find a concrete cycle within the SCC, starting and ending at witnessStart.
+  const startKey = witnessStart
+  const startSuccs = (adj.get(startKey) ?? []).filter((k) => witnessScc.has(k))
+
+  let cycleKeys: string[] = []
+  if (witnessScc.size === 1) {
+    // Must be a self-loop to be cyclic.
+    cycleKeys = [startKey, startKey]
+  } else if (startSuccs.length === 0) {
+    cycleKeys = [startKey]
+  } else {
+    const first = startSuccs[0]
+    const q: string[] = [first]
+    const prev = new Map<string, string | null>()
+    prev.set(first, null)
+
+    while (q.length > 0 && !prev.has(startKey)) {
+      const x = q.shift()
+      if (!x) break
+      const succs = adj.get(x) ?? []
+      for (const y of succs) {
+        if (!witnessScc.has(y)) continue
+        if (prev.has(y)) continue
+        prev.set(y, x)
+        q.push(y)
+      }
+    }
+
+    if (!prev.has(startKey)) {
+      cycleKeys = [startKey]
+    } else {
+      const backPath: string[] = []
+      let t: string | null = startKey
+      while (t !== null) {
+        backPath.push(t)
+        t = prev.get(t) ?? null
+      }
+      backPath.reverse() // first .. startKey
+      cycleKeys = [startKey, ...backPath]
+    }
+  }
+
+  const cycle = cycleKeys.map((k) => nodes.get(k)?.systemState).filter((s): s is S => s !== undefined)
+
+  return {status: 'violated', name, pathToCycle, cycle}
 }
 
 // Keep the old Büchi-based implementation for reference (unused)

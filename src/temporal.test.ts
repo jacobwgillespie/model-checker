@@ -7,6 +7,7 @@ import {
   done,
   eventually,
   implies,
+  type Model,
   next,
   not,
   or,
@@ -14,7 +15,7 @@ import {
   processEntityModel,
   release,
   until,
-  type Model,
+  weakUntil,
 } from './index'
 
 // =============================================================================
@@ -46,68 +47,37 @@ function createCounterModel(limit: number) {
 }
 
 /**
- * Create a model with two boolean flags that can be set
+ * Create a tiny nondeterministic model where `done` is reachable but can be postponed forever.
+ *
+ * start --stay--> start
+ * start --finish-> done --loop--> done
  */
-function createFlagModel() {
-  interface State {
-    flagA: boolean
-    flagB: boolean
-  }
+function createStayOrFinishModel(): Model<{done: boolean}> {
+  type State = {done: boolean}
 
-  const setter = process<State>()({
-    actions: {
-      setA: (s) => {
-        s.flagA = true
-        done()
-      },
-      setB: (s) => {
-        s.flagB = true
-        done()
-      },
-      setBoth: (s) => {
-        s.flagA = true
-        s.flagB = true
-        done()
-      },
+  return {
+    init: () => [{done: false}],
+    next: (s: State) => {
+      if (s.done) {
+        return {action: 'loop', state: {done: true}}
+      }
+      return [
+        {action: 'stay', state: {done: false}},
+        {action: 'finish', state: {done: true}},
+      ]
     },
-  })
-
-  return processEntityModel({
-    init: {flagA: false, flagB: false},
-    processes: {setter},
     invariants: [],
-  })
+  }
 }
 
-/**
- * Create a model that transitions through states: idle -> working -> done
- */
-function createSequenceModel() {
-  interface State {
-    phase: 'idle' | 'working' | 'done'
-  }
+function createToggleModel(initialOn: boolean): Model<{on: boolean}> {
+  type State = {on: boolean}
 
-  const worker = process<State>()({
-    actions: {
-      start: (s) => {
-        if (s.phase === 'idle') {
-          s.phase = 'working'
-        }
-      },
-      finish: (s) => {
-        if (s.phase === 'working') {
-          s.phase = 'done'
-          done()
-        }
-      },
-    },
-  })
-
-  return processEntityModel({
-    init: {phase: 'idle' as const},
-    processes: {worker},
+  return {
+    init: () => [{on: initialOn}],
+    next: (s: State) => ({action: 'toggle', state: {on: !s.on}}),
     invariants: [],
-  })
+  }
 }
 
 /**
@@ -270,6 +240,52 @@ describe('eventually()', () => {
     const results = checkTemporalProperties(model, [prop], {maxStates: 100})
     expect(results[0].status).toBe('violated')
   })
+
+  test('violated when goal is reachable but can be postponed forever (cycle counterexample)', () => {
+    const model = createStayOrFinishModel()
+
+    const prop = eventually(atom('done', (s: {done: boolean}) => s.done))
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('violated')
+  })
+})
+
+// =============================================================================
+// Tests: next() - ○P (Next)
+// =============================================================================
+
+describe('next()', () => {
+  test('satisfied when all immediate successors satisfy P', () => {
+    type State = {value: number}
+
+    const model: Model<State> = {
+      init: () => [{value: 0}],
+      next: (_s) => ({action: 'set', state: {value: 1}}),
+      invariants: [],
+    }
+
+    const prop = next(atom('value == 1', (s: State) => s.value === 1))
+    const results = checkTemporalProperties(model, [prop], {maxStates: 20})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('violated when some immediate successor violates P', () => {
+    type State = {value: 0 | 1}
+
+    const model: Model<State> = {
+      init: () => [{value: 0}],
+      next: (s) => [
+        {action: 'stay', state: {value: s.value}},
+        {action: 'go', state: {value: 1}},
+      ],
+      invariants: [],
+    }
+
+    const prop = next(atom('value == 1', (s: State) => s.value === 1))
+    const results = checkTemporalProperties(model, [prop], {maxStates: 50})
+    expect(results[0].status).toBe('violated')
+  })
 })
 
 // =============================================================================
@@ -425,14 +441,12 @@ describe('implies()', () => {
 
 describe('until()', () => {
   test('satisfied when Q eventually holds and P holds until then', () => {
-    const model = createSequenceModel()
+    const model = createCounterModel(3)
 
-    type State = {phase: 'idle' | 'working' | 'done'}
-
-    // (not done) U done - "not done until done"
+    // (count < 3) U (count == 3) - "count stays < 3 until it reaches 3"
     const prop = until(
-      atom('not done', (s) => getShared<State>(s).phase !== 'done'),
-      atom('done', (s) => getShared<State>(s).phase === 'done'),
+      atom('count < 3', (s) => getShared<{count: number}>(s).count < 3),
+      atom('count == 3', (s) => getShared<{count: number}>(s).count === 3),
     )
 
     const results = checkTemporalProperties(model, [prop], {maxStates: 100})
@@ -467,6 +481,54 @@ describe('until()', () => {
 
     const results = checkTemporalProperties(model, [prop], {maxStates: 100})
     expect(results[0].status).toBe('violated')
+  })
+})
+
+// =============================================================================
+// Tests: weakUntil() - P W Q (Weak Until)
+// =============================================================================
+
+describe('weakUntil()', () => {
+  test('satisfied when Q never holds but P holds forever', () => {
+    type State = {tick: number}
+
+    const model: Model<State> = {
+      init: () => [{tick: 0}],
+      next: (s) => ({action: 'stutter', state: {tick: s.tick}}),
+      invariants: [],
+    }
+
+    const prop = weakUntil(
+      atom('P (always true)', () => true),
+      atom('Q (always false)', () => false),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 20})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('violated when Q never holds and P does not hold forever', () => {
+    const model = createToggleModel(true)
+
+    const prop = weakUntil(
+      atom('P (on)', (s: {on: boolean}) => s.on),
+      atom('Q (never)', () => false),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 50})
+    expect(results[0].status).toBe('violated')
+  })
+
+  test('satisfied when Q eventually holds and P holds until then', () => {
+    const model = createCounterModel(3)
+
+    const prop = weakUntil(
+      atom('count < 2', (s) => getShared<{count: number}>(s).count < 2),
+      atom('count == 2', (s) => getShared<{count: number}>(s).count === 2),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
   })
 })
 
@@ -938,8 +1000,8 @@ describe('until combinations', () => {
     )
 
     const results = checkTemporalProperties(model, [prop], {maxStates: 100})
-    // Complex nested temporal formulas return inconclusive (would need full Büchi automaton)
-    expect(results[0].status).toBe('inconclusive')
+    // Full Büchi automaton checking supports this nesting
+    expect(results[0].status).toBe('satisfied')
   })
 })
 
@@ -1085,8 +1147,8 @@ describe('complex multi-operator combinations', () => {
     )
 
     const results = checkTemporalProperties(model, [prop], {maxStates: 100})
-    // Complex nested temporal formulas return inconclusive (would need full Büchi automaton)
-    expect(results[0].status).toBe('inconclusive')
+    // Full Büchi automaton checking supports this nesting
+    expect(results[0].status).toBe('satisfied')
   })
 
   test('□((P ∧ Q) → ◇R) - conjunctive antecedent', () => {
@@ -1120,8 +1182,8 @@ describe('complex multi-operator combinations', () => {
     )
 
     const results = checkTemporalProperties(model, [prop], {maxStates: 100})
-    // Complex nested temporal formulas return inconclusive (would need full Büchi automaton)
-    expect(results[0].status).toBe('inconclusive')
+    // Full Büchi automaton checking supports this nesting
+    expect(results[0].status).toBe('satisfied')
   })
 
   test('□(P → ¬Q) - mutual exclusion pattern', () => {
@@ -1156,7 +1218,7 @@ describe('complex multi-operator combinations', () => {
     )
 
     const results = checkTemporalProperties(model, [prop], {maxStates: 100})
-    // Complex combinations of temporal operators return inconclusive (would need full Büchi automaton)
-    expect(results[0].status).toBe('inconclusive')
+    // Full Büchi automaton checking supports this nesting
+    expect(results[0].status).toBe('satisfied')
   })
 })
