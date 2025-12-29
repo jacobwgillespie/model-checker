@@ -510,7 +510,8 @@ interface OpLogEntry {
 interface ProcessInstanceState<L> {
   action: string | null // Current action being executed, or null if idle
   pc: number // Operation count within current action (shared reads + shared writes)
-  local: L
+  local: L // Current local state (updated at each yield)
+  initialLocal: L // Local state at action start (for consistent replay)
   done: boolean
   opLog: OpLogEntry[] // Log of shared state operation values for replay
 }
@@ -579,13 +580,15 @@ type InternalState<S, P extends Record<string, ProcessEntityDef<S, any>>> = {
 function runWithYieldPoints<S extends object, L extends Record<string, unknown>>(
   currentState: S,
   opLog: OpLogEntry[],
-  local: L,
+  initialLocal: L,
   action: (state: S, local: L) => void,
   targetPc: number,
 ): {nextState: S; nextLocal: L; yielded: boolean; terminated: boolean; newOpLog: OpLogEntry[]} {
   let operationCount = 0
   const stateWork = structuredClone(currentState)
-  const localWork = structuredClone(local)
+  // Start from INITIAL local state, not the state at yield point
+  // This ensures guards and other early code see consistent values during replay
+  const localWork = structuredClone(initialLocal)
   const newOpLog: OpLogEntry[] = []
 
   // Shared state proxy: yields on READS and WRITES
@@ -634,13 +637,13 @@ function runWithYieldPoints<S extends object, L extends Record<string, unknown>>
   })
 
   // Local state proxy: NO yields (local state is per-process, invisible to others)
-  // Local reads and writes are "free" - they happen atomically from other processes' POV
+  // Local reads and writes happen normally - they're re-executed on each replay
+  // from the initial state, ensuring consistent behavior
   const localProxy = new Proxy(localWork, {
     get(target, prop, receiver) {
       return Reflect.get(target, prop, receiver)
     },
     set(target, prop, value) {
-      // Just write, no yield - local state is invisible to other processes
       return Reflect.set(target, prop, value)
     },
   })
@@ -732,10 +735,12 @@ export function processEntityModel<S extends object, P extends Record<string, Pr
     init: () => {
       const __processes = {} as FullState['__processes']
       for (const [id, proc] of Object.entries(config.processes)) {
+        const initialLocal = structuredClone(proc.local)
         ;(__processes as Record<string, ProcessInstanceState<unknown>>)[id] = {
           action: null,
           pc: 0,
-          local: structuredClone(proc.local),
+          local: initialLocal,
+          initialLocal: structuredClone(initialLocal),
           done: false,
           opLog: [],
         }
@@ -758,20 +763,25 @@ export function processEntityModel<S extends object, P extends Record<string, Pr
 
       // If not in an action, pick one (each action is a branch in the state tree)
       let actionName: string
+      let initialLocal: Record<string, unknown>
       if (procState.action === null) {
+        // Starting a new action - capture current local state as initial
         actionName = oneOf(Object.keys(proc.actions))
+        initialLocal = procState.local as Record<string, unknown>
       } else {
-        // Continue the in-progress action
+        // Continue the in-progress action - use the saved initial local state
         actionName = procState.action
+        initialLocal = procState.initialLocal as Record<string, unknown>
       }
 
       const actionFn = proc.actions[actionName]
 
       // Run action with yield point tracking and operation log for replay
+      // Pass initialLocal so replay starts from the same local state as the action started with
       const {nextState, nextLocal, yielded, terminated, newOpLog} = runWithYieldPoints(
         state.__shared,
         procState.opLog as OpLogEntry[],
-        procState.local as Record<string, unknown>,
+        initialLocal,
         actionFn,
         procState.pc,
       )
@@ -790,6 +800,7 @@ export function processEntityModel<S extends object, P extends Record<string, Pr
         nextProcState.action = null
         nextProcState.pc = 0
         nextProcState.opLog = []
+        nextProcState.initialLocal = nextLocal // Reset for potential future use
         nextProcState.done = true
         return {action: `${processId}:${actionName}[done]`, state: nextFullState}
       } else if (yielded) {
@@ -797,12 +808,15 @@ export function processEntityModel<S extends object, P extends Record<string, Pr
         nextProcState.action = actionName
         nextProcState.pc++
         nextProcState.opLog = newOpLog
+        // Keep initialLocal unchanged - it's the state at action START, not at yield
+        nextProcState.initialLocal = structuredClone(initialLocal)
         return {action: `${processId}:${actionName}[${nextProcState.pc}]`, state: nextFullState}
       } else {
         // Action completed (but process not terminated) - reset for next action
         nextProcState.action = null
         nextProcState.pc = 0
         nextProcState.opLog = []
+        nextProcState.initialLocal = nextLocal // Next action starts with current local state
         // Process stays alive - can execute more actions!
         return {action: `${processId}:${actionName}`, state: nextFullState}
       }
@@ -905,13 +919,19 @@ export function eventualValue<K extends string, T>(key: K, initial: T): Eventual
     key,
     initial: {current: initial, pending: initial},
     read<S extends Record<K, EventualValueState<T>>>(state: S): T {
+      // Access state[key] to trigger proxy yield, then get .current
       return state[key].current
     },
     write<S extends Record<K, EventualValueState<T>>>(state: S, value: T): void {
-      state[key].pending = value
+      // Read-modify-write at top level to trigger proxy yield on the write
+      // (nested property writes like state[key].pending = x don't trigger proxy)
+      const ev = state[key] // triggers read yield
+      state[key] = {...ev, pending: value} // triggers write yield
     },
     sync<S extends Record<K, EventualValueState<T>>>(state: S): void {
-      state[key].current = state[key].pending
+      // Same pattern: read-modify-write at top level
+      const ev = state[key] // triggers read yield
+      state[key] = {...ev, current: ev.pending} // triggers write yield
     },
   }
 }
@@ -931,8 +951,8 @@ export function eventualValue<K extends string, T>(key: K, initial: T): Eventual
  * const replicator = eventualReplicator([userCount, orderTotal])
  * // Creates a process with actions: sync_userCount, sync_orderTotal
  */
-// biome-ignore lint/suspicious/noExplicitAny: EventualValue types vary
 export function eventualReplicator<S extends object>(
+  // biome-ignore lint/suspicious/noExplicitAny: EventualValue types vary
   values: EventualValue<any, any>[],
 ): ProcessEntityDef<S, Record<string, never>> {
   const actions: Record<string, (state: S) => void> = {}
