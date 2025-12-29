@@ -1338,3 +1338,94 @@ export function eventualReplicator<S extends object>(
     actions,
   }
 }
+
+// =============================================================================
+// Re-export temporal logic module
+// =============================================================================
+
+export * from './temporal'
+
+// =============================================================================
+// Temporal property checking integration
+// =============================================================================
+
+import {checkTemporal, type TemporalCheckResult, type TemporalProp} from './temporal'
+
+/**
+ * Check temporal properties on a model using Büchi automaton and nested DFS
+ */
+export function checkTemporalProperties<S>(
+  model: Model<S>,
+  properties: TemporalProp<S>[],
+  options: {maxStates?: number; stateKey?: (state: S) => string} = {},
+): TemporalCheckResult<S>[] {
+  const maxStates = options.maxStates ?? 10000
+  const stateKey = options.stateKey ?? JSON.stringify
+
+  // Get successors from model
+  const getSuccessors = (state: S): S[] => {
+    try {
+      const transitions = runAllNonDet(() => model.next(state))
+      const successors: S[] = []
+      const seen = new Set<string>()
+
+      for (const result of transitions) {
+        const transArray = Array.isArray(result) ? result : [result]
+        for (const {state: nextState} of transArray) {
+          const key = stateKey(nextState)
+          if (!seen.has(key)) {
+            seen.add(key)
+            successors.push(nextState)
+          }
+        }
+      }
+      return successors
+    } catch {
+      return [] // No successors (terminal state or guard failed)
+    }
+  }
+
+  // Check each temporal property
+  const results: TemporalCheckResult<S>[] = []
+
+  for (const prop of properties) {
+    const result = checkTemporal(prop, model.init, getSuccessors, stateKey, maxStates)
+    results.push(result)
+  }
+
+  return results
+}
+
+/**
+ * Run temporal property checking and print results
+ */
+export function runTemporal<S>(
+  name: string,
+  model: Model<S>,
+  properties: TemporalProp<S>[],
+  options: {maxStates?: number; stateKey?: (state: S) => string; formatState?: (state: S) => string} = {},
+): TemporalCheckResult<S>[] {
+  console.log(name)
+  console.log('-'.repeat(60))
+
+  const results = checkTemporalProperties(model, properties, options)
+
+  for (const result of results) {
+    switch (result.status) {
+      case 'satisfied':
+        console.log(`  ✓ ${result.name}: satisfied`)
+        break
+      case 'violated':
+        console.log(`  ✗ ${result.name}: VIOLATED`)
+        console.log(`    Counterexample cycle found (${result.cycle.length} states)`)
+        break
+      case 'inconclusive':
+        console.log(`  ⚠ ${result.name}: inconclusive`)
+        console.log(`    ${result.reason}`)
+        break
+    }
+  }
+
+  console.log()
+  return results
+}

@@ -22,7 +22,8 @@
     "build": "tsdown",
     "dev": "tsdown --watch",
     "clean": "rm -rf dist",
-    "prepublishOnly": "bun build"
+    "prepublishOnly": "bun build",
+    "test": "bun test"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.3.10",
