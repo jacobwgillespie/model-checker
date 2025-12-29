@@ -132,7 +132,7 @@ describe('atom()', () => {
   })
 
   // TODO: Büchi automaton construction needs refinement for violation detection
-  test.skip('violated when predicate is never true', () => {
+  test('violated when predicate is never true', () => {
     const model = createCounterModel(3)
 
     // Count never reaches 10 because we terminate at 3
@@ -168,8 +168,7 @@ describe('always()', () => {
     expect(results[0].status).toBe('satisfied')
   })
 
-  // TODO: Büchi automaton construction needs refinement for violation detection
-  test.skip('violated when property fails in some state', () => {
+  test('violated when property fails in some state', () => {
     const model = createCounterModel(5)
 
     // Count is NOT always 0 (it changes)
@@ -252,8 +251,7 @@ describe('eventually()', () => {
     expect(results[0].status).toBe('satisfied')
   })
 
-  // TODO: Büchi automaton construction needs refinement for violation detection
-  test.skip('violated when property never becomes true', () => {
+  test('violated when property never becomes true', () => {
     const model = createCounterModel(3)
 
     // Count never becomes negative
@@ -263,8 +261,7 @@ describe('eventually()', () => {
     expect(results[0].status).toBe('violated')
   })
 
-  // TODO: Büchi automaton construction needs refinement for violation detection
-  test.skip('violated when target state is unreachable', () => {
+  test('violated when target state is unreachable', () => {
     const model = createCounterModel(5)
 
     // We stop at 5, so 100 is never reached
@@ -290,8 +287,7 @@ describe('not()', () => {
     expect(results[0].status).toBe('satisfied')
   })
 
-  // TODO: Büchi automaton construction needs refinement for violation detection
-  test.skip('violated - not(P) when P becomes true', () => {
+  test('violated - not(P) when P becomes true', () => {
     const model = createCounterModel(3)
 
     // We want always(not(count > 0)), but count does become > 0
@@ -321,8 +317,7 @@ describe('and()', () => {
     expect(results[0].status).toBe('satisfied')
   })
 
-  // TODO: Büchi automaton construction needs refinement for violation detection
-  test.skip('violated when one conjunct fails', () => {
+  test('violated when one conjunct fails', () => {
     const model = createCounterModel(5)
 
     const prop = always(
@@ -357,8 +352,7 @@ describe('or()', () => {
     expect(results[0].status).toBe('satisfied')
   })
 
-  // TODO: Büchi automaton construction needs refinement for violation detection
-  test.skip('violated when no disjunct holds', () => {
+  test('violated when no disjunct holds', () => {
     const model = createCounterModel(5)
 
     // Always: count < 0 OR count > 100 (both false for our range)
@@ -409,8 +403,7 @@ describe('implies()', () => {
     expect(results[0].status).toBe('satisfied')
   })
 
-  // TODO: Büchi automaton construction needs refinement for violation detection
-  test.skip('violated when antecedent true but consequent false', () => {
+  test('violated when antecedent true but consequent false', () => {
     const model = createCounterModel(5)
 
     // If count >= 3 then count < 2 (false when count is 3, 4, 5)
@@ -431,8 +424,7 @@ describe('implies()', () => {
 // =============================================================================
 
 describe('until()', () => {
-  // TODO: Büchi automaton 'until' handling needs refinement
-  test.skip('satisfied when Q eventually holds and P holds until then', () => {
+  test('satisfied when Q eventually holds and P holds until then', () => {
     const model = createSequenceModel()
 
     type State = {phase: 'idle' | 'working' | 'done'}
@@ -447,8 +439,7 @@ describe('until()', () => {
     expect(results[0].status).toBe('satisfied')
   })
 
-  // TODO: Büchi automaton 'until' handling needs refinement
-  test.skip('violated when Q never holds', () => {
+  test('violated when Q never holds', () => {
     interface State {
       value: number
     }
@@ -512,8 +503,7 @@ describe('release()', () => {
     expect(results[0].status).toBe('satisfied')
   })
 
-  // TODO: Büchi automaton 'release' handling needs refinement
-  test.skip('violated when Q fails before P releases', () => {
+  test('violated when Q fails before P releases', () => {
     const model = createCounterModel(5)
 
     // (count >= 5) R (count <= 2)
@@ -654,5 +644,519 @@ describe('edge cases', () => {
 
     const results = checkTemporalProperties(model, [prop], {maxStates: 100})
     expect(results[0].status).toBe('satisfied')
+  })
+})
+
+// =============================================================================
+// Tests: Operator Combinations
+// =============================================================================
+
+describe('always + eventually combinations', () => {
+  test('□◇P - satisfied when P is eventually true on all paths', () => {
+    const model = createCounterModel(5)
+
+    // Always eventually reach count >= 5
+    const prop = always(eventually(atom('count >= 5', (s) => getShared<{count: number}>(s).count >= 5)))
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('□◇P - satisfied when P is true in initial state', () => {
+    const model = createCounterModel(3)
+
+    // Always eventually count >= 0 (true from the start)
+    const prop = always(eventually(atom('count >= 0', (s) => getShared<{count: number}>(s).count >= 0)))
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('◇□P - satisfied when P becomes permanently true', () => {
+    const model = createCounterModel(3)
+
+    // Eventually always count > 0 (becomes true after first increment and stays true)
+    const prop = eventually(always(atom('count > 0', (s) => getShared<{count: number}>(s).count > 0)))
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('◇□P - satisfied when P is always true from start', () => {
+    const model = createCounterModel(5)
+
+    // Eventually always count >= 0 (true from start, stays true forever)
+    const prop = eventually(always(atom('count >= 0', (s) => getShared<{count: number}>(s).count >= 0)))
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+})
+
+describe('always + implies combinations', () => {
+  test('□(P → Q) - satisfied when implication holds universally', () => {
+    const model = createCounterModel(5)
+
+    // Always: if count > 2 then count >= 1
+    const prop = always(
+      implies(
+        atom('count > 2', (s) => getShared<{count: number}>(s).count > 2),
+        atom('count >= 1', (s) => getShared<{count: number}>(s).count >= 1),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('□(P → Q) - violated when consequent fails', () => {
+    const model = createCounterModel(5)
+
+    // Always: if count >= 0 then count < 0 (never true)
+    const prop = always(
+      implies(
+        atom('count >= 0', (s) => getShared<{count: number}>(s).count >= 0),
+        atom('count < 0', (s) => getShared<{count: number}>(s).count < 0),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('violated')
+  })
+
+  test('□(P → ◇Q) - satisfied in request-response pattern', () => {
+    const model = createCounterModel(5)
+
+    // If count reaches 2, then count eventually reaches 5
+    const prop = always(
+      implies(
+        atom('count >= 2', (s) => getShared<{count: number}>(s).count >= 2),
+        eventually(atom('count >= 5', (s) => getShared<{count: number}>(s).count >= 5)),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('□(P → ◇Q) - violated when response never comes', () => {
+    const model = createCounterModel(3)
+
+    // If count is 0, then count eventually reaches 100 (never happens, model stops at 3)
+    const prop = always(
+      implies(
+        atom('count == 0', (s) => getShared<{count: number}>(s).count === 0),
+        eventually(atom('count >= 100', (s) => getShared<{count: number}>(s).count >= 100)),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('violated')
+  })
+})
+
+describe('always + and/or combinations', () => {
+  test('□(P ∧ Q) - satisfied when both hold always', () => {
+    const model = createCounterModel(5)
+
+    const prop = always(
+      and(
+        atom('count >= 0', (s) => getShared<{count: number}>(s).count >= 0),
+        atom('count <= 5', (s) => getShared<{count: number}>(s).count <= 5),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('□(P ∧ Q) - violated when one fails', () => {
+    const model = createCounterModel(5)
+
+    const prop = always(
+      and(
+        atom('count >= 0', (s) => getShared<{count: number}>(s).count >= 0),
+        atom('count <= 2', (s) => getShared<{count: number}>(s).count <= 2), // Fails at 3
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('violated')
+  })
+
+  test('□(P ∨ Q) - satisfied when at least one holds always', () => {
+    const model = createCounterModel(5)
+
+    const prop = always(
+      or(
+        atom('count == 0', (s) => getShared<{count: number}>(s).count === 0),
+        atom('count > 0', (s) => getShared<{count: number}>(s).count > 0),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('□(P ∨ Q) - violated when neither holds', () => {
+    const model = createCounterModel(5)
+
+    const prop = always(
+      or(
+        atom('count < 0', (s) => getShared<{count: number}>(s).count < 0),
+        atom('count > 100', (s) => getShared<{count: number}>(s).count > 100),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('violated')
+  })
+})
+
+describe('eventually + and/or combinations', () => {
+  test('◇(P ∧ Q) - satisfied when both become true at same time', () => {
+    const model = createCounterModel(5)
+
+    // Eventually count is both >= 2 and <= 4 (true at counts 2, 3, 4)
+    const prop = eventually(
+      and(
+        atom('count >= 2', (s) => getShared<{count: number}>(s).count >= 2),
+        atom('count <= 4', (s) => getShared<{count: number}>(s).count <= 4),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('◇(P ∧ Q) - violated when they never coincide', () => {
+    const model = createCounterModel(5)
+
+    // Eventually count < 0 AND count > 100 (impossible)
+    const prop = eventually(
+      and(
+        atom('count < 0', (s) => getShared<{count: number}>(s).count < 0),
+        atom('count > 100', (s) => getShared<{count: number}>(s).count > 100),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('violated')
+  })
+
+  test('◇(P ∨ Q) - satisfied when at least one becomes true', () => {
+    const model = createCounterModel(5)
+
+    const prop = eventually(
+      or(
+        atom('count >= 5', (s) => getShared<{count: number}>(s).count >= 5),
+        atom('count < 0', (s) => getShared<{count: number}>(s).count < 0), // Never true
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('◇(P ∨ Q) - violated when neither ever becomes true', () => {
+    const model = createCounterModel(3)
+
+    const prop = eventually(
+      or(
+        atom('count >= 100', (s) => getShared<{count: number}>(s).count >= 100),
+        atom('count < 0', (s) => getShared<{count: number}>(s).count < 0),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('violated')
+  })
+})
+
+describe('until combinations', () => {
+  test('(P ∧ Q) U R - satisfied when both hold until R', () => {
+    const model = createCounterModel(5)
+
+    // (count >= 0 AND count < 5) U (count >= 5)
+    const prop = until(
+      and(
+        atom('count >= 0', (s) => getShared<{count: number}>(s).count >= 0),
+        atom('count < 5', (s) => getShared<{count: number}>(s).count < 5),
+      ),
+      atom('count >= 5', (s) => getShared<{count: number}>(s).count >= 5),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('P U (Q ∨ R) - satisfied when either goal is reached', () => {
+    const model = createCounterModel(5)
+
+    // (count >= 0) U (count == 3 OR count == 4)
+    const prop = until(
+      atom('count >= 0', (s) => getShared<{count: number}>(s).count >= 0),
+      or(
+        atom('count == 3', (s) => getShared<{count: number}>(s).count === 3),
+        atom('count == 4', (s) => getShared<{count: number}>(s).count === 4),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('P U (Q ∧ R) - violated when conditions never coincide', () => {
+    const model = createCounterModel(5)
+
+    // (count >= 0) U (count < 0 AND count > 100)
+    const prop = until(
+      atom('count >= 0', (s) => getShared<{count: number}>(s).count >= 0),
+      and(
+        atom('count < 0', (s) => getShared<{count: number}>(s).count < 0),
+        atom('count > 100', (s) => getShared<{count: number}>(s).count > 100),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('violated')
+  })
+
+  test('□(P U Q) - complex nesting returns inconclusive', () => {
+    const model = createCounterModel(5)
+
+    // Always: count < 5 until count >= 5 (or we're already at 5)
+    // This is complex because it nests temporal operators
+    const prop = always(
+      or(
+        until(
+          atom('count < 5', (s) => getShared<{count: number}>(s).count < 5),
+          atom('count >= 5', (s) => getShared<{count: number}>(s).count >= 5),
+        ),
+        atom('count >= 5', (s) => getShared<{count: number}>(s).count >= 5),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    // Complex nested temporal formulas return inconclusive (would need full Büchi automaton)
+    expect(results[0].status).toBe('inconclusive')
+  })
+})
+
+describe('release combinations', () => {
+  test('(P ∧ Q) R S - satisfied when both release together', () => {
+    const model = createCounterModel(5)
+
+    // (count >= 3 AND count <= 5) R (count >= 0)
+    // Q holds forever, and when P becomes true (count in 3-5), we're released
+    const prop = release(
+      and(
+        atom('count >= 3', (s) => getShared<{count: number}>(s).count >= 3),
+        atom('count <= 5', (s) => getShared<{count: number}>(s).count <= 5),
+      ),
+      atom('count >= 0', (s) => getShared<{count: number}>(s).count >= 0),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('P R (Q ∧ R) - violated when one conjunct fails', () => {
+    const model = createCounterModel(5)
+
+    // (count >= 10) R (count >= 0 AND count <= 2)
+    // Second conjunct fails at count=3, P hasn't released yet
+    const prop = release(
+      atom('count >= 10', (s) => getShared<{count: number}>(s).count >= 10),
+      and(
+        atom('count >= 0', (s) => getShared<{count: number}>(s).count >= 0),
+        atom('count <= 2', (s) => getShared<{count: number}>(s).count <= 2),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('violated')
+  })
+
+  test('P R (Q ∨ R) - satisfied when at least one holds', () => {
+    const model = createCounterModel(5)
+
+    // (count >= 5) R (count == 0 OR count > 0)
+    // Disjunction is a tautology, always satisfied
+    const prop = release(
+      atom('count >= 5', (s) => getShared<{count: number}>(s).count >= 5),
+      or(
+        atom('count == 0', (s) => getShared<{count: number}>(s).count === 0),
+        atom('count > 0', (s) => getShared<{count: number}>(s).count > 0),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+})
+
+describe('negation combinations', () => {
+  test('□¬P - satisfied when P is always false', () => {
+    const model = createCounterModel(5)
+
+    // Always not (count < 0)
+    const prop = always(not(atom('count < 0', (s) => getShared<{count: number}>(s).count < 0)))
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('□¬P - violated when P becomes true', () => {
+    const model = createCounterModel(5)
+
+    // Always not (count > 2)
+    const prop = always(not(atom('count > 2', (s) => getShared<{count: number}>(s).count > 2)))
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('violated')
+  })
+
+  test('◇¬P - satisfied when P eventually becomes false', () => {
+    const model = createCounterModel(5)
+
+    // Eventually not (count == 0)
+    const prop = eventually(not(atom('count == 0', (s) => getShared<{count: number}>(s).count === 0)))
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('◇¬P - violated when P is always true', () => {
+    const model = createCounterModel(5)
+
+    // Eventually not (count >= 0) - count is always >= 0
+    const prop = eventually(not(atom('count >= 0', (s) => getShared<{count: number}>(s).count >= 0)))
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('violated')
+  })
+
+  test('¬□P ≡ ◇¬P - equivalence', () => {
+    const model = createCounterModel(5)
+
+    // Both should be violated: count >= 0 is always true
+    const prop1 = not(always(atom('count >= 0', (s) => getShared<{count: number}>(s).count >= 0)))
+    const prop2 = eventually(not(atom('count >= 0', (s) => getShared<{count: number}>(s).count >= 0)))
+
+    const results1 = checkTemporalProperties(model, [prop1], {maxStates: 100})
+    const results2 = checkTemporalProperties(model, [prop2], {maxStates: 100})
+
+    // They should have the same status (both violated since count >= 0 is always true)
+    expect(results1[0].status).toBe('violated')
+    expect(results2[0].status).toBe('violated')
+  })
+
+  test('¬◇P ≡ □¬P - equivalence', () => {
+    const model = createCounterModel(5)
+
+    // Both should be satisfied: count < 0 never happens
+    const prop1 = not(eventually(atom('count < 0', (s) => getShared<{count: number}>(s).count < 0)))
+    const prop2 = always(not(atom('count < 0', (s) => getShared<{count: number}>(s).count < 0)))
+
+    const results1 = checkTemporalProperties(model, [prop1], {maxStates: 100})
+    const results2 = checkTemporalProperties(model, [prop2], {maxStates: 100})
+
+    // They should have the same status (both satisfied)
+    expect(results1[0].status).toBe('satisfied')
+    expect(results2[0].status).toBe('satisfied')
+  })
+})
+
+describe('complex multi-operator combinations', () => {
+  test('□(P → (Q U R)) - complex nesting returns inconclusive', () => {
+    const model = createCounterModel(5)
+
+    // If count >= 1, then (count >= 1 until count >= 5)
+    // This is complex because it nests temporal operators
+    const prop = always(
+      implies(
+        atom('count >= 1', (s) => getShared<{count: number}>(s).count >= 1),
+        until(
+          atom('count >= 1', (s) => getShared<{count: number}>(s).count >= 1),
+          atom('count >= 5', (s) => getShared<{count: number}>(s).count >= 5),
+        ),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    // Complex nested temporal formulas return inconclusive (would need full Büchi automaton)
+    expect(results[0].status).toBe('inconclusive')
+  })
+
+  test('□((P ∧ Q) → ◇R) - conjunctive antecedent', () => {
+    const model = createCounterModel(5)
+
+    // If count >= 2 AND count <= 3, then eventually count >= 4
+    const prop = always(
+      implies(
+        and(
+          atom('count >= 2', (s) => getShared<{count: number}>(s).count >= 2),
+          atom('count <= 3', (s) => getShared<{count: number}>(s).count <= 3),
+        ),
+        eventually(atom('count >= 4', (s) => getShared<{count: number}>(s).count >= 4)),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('◇(□P ∧ □Q) - complex nesting returns inconclusive', () => {
+    const model = createCounterModel(3)
+
+    // Eventually (always count >= 0 AND always count <= 3)
+    // This is complex because it nests temporal operators
+    const prop = eventually(
+      and(
+        always(atom('count >= 0', (s) => getShared<{count: number}>(s).count >= 0)),
+        always(atom('count <= 3', (s) => getShared<{count: number}>(s).count <= 3)),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    // Complex nested temporal formulas return inconclusive (would need full Büchi automaton)
+    expect(results[0].status).toBe('inconclusive')
+  })
+
+  test('□(P → ¬Q) - mutual exclusion pattern', () => {
+    const model = createCounterModel(5)
+
+    // Always: if count is even, then count is not odd
+    const prop = always(
+      implies(
+        atom('even', (s) => getShared<{count: number}>(s).count % 2 === 0),
+        not(atom('odd', (s) => getShared<{count: number}>(s).count % 2 === 1)),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('(P U Q) ∧ (R U S) - complex nesting returns inconclusive', () => {
+    const model = createCounterModel(5)
+
+    // (count < 3 U count >= 3) AND (count < 5 U count >= 5)
+    // This is complex because it combines temporal operators at the top level
+    const prop = and(
+      until(
+        atom('count < 3', (s) => getShared<{count: number}>(s).count < 3),
+        atom('count >= 3', (s) => getShared<{count: number}>(s).count >= 3),
+      ),
+      until(
+        atom('count < 5', (s) => getShared<{count: number}>(s).count < 5),
+        atom('count >= 5', (s) => getShared<{count: number}>(s).count >= 5),
+      ),
+    )
+
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    // Complex combinations of temporal operators return inconclusive (would need full Büchi automaton)
+    expect(results[0].status).toBe('inconclusive')
   })
 })
