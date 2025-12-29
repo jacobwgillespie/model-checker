@@ -73,7 +73,9 @@ run(
   processEntityModel({
     init: initialState,
     processes: {gc: naiveGC, pusher: naivePusher},
-    invariants: [{name: 'no dangling links', check: (s) => (s.blobLink ? s.blobS3 === 'exists' : true)}],
+    invariants: [
+      {name: 'no dangling links', check: (ctx) => (ctx.state.blobLink ? ctx.state.blobS3 === 'exists' : true)},
+    ],
   }),
   {maxDepth: 25},
 )
@@ -120,7 +122,9 @@ run(
   processEntityModel({
     init: initialState,
     processes: {gc: safeGC, pusher: safePusher},
-    invariants: [{name: 'no dangling links', check: (s) => (s.blobLink ? s.blobS3 === 'exists' : true)}],
+    invariants: [
+      {name: 'no dangling links', check: (ctx) => (ctx.state.blobLink ? ctx.state.blobS3 === 'exists' : true)},
+    ],
   }),
   {maxDepth: 25},
 )

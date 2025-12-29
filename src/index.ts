@@ -325,51 +325,49 @@ function formatProcessState<S>(state: S): string {
   }
 
   const stateObj = state as Record<string, unknown>
-  if (!('__processes' in stateObj)) {
-    return JSON.stringify(state, null, 2)
-  }
 
-  const {__processes, ...sharedState} = stateObj
-  const processes = __processes as Record<string, ProcessEntityInstanceState<unknown>>
+  // Check for new internal state format (__shared + __processes)
+  if ('__shared' in stateObj && '__processes' in stateObj) {
+    const sharedState = stateObj.__shared
+    const processes = stateObj.__processes as Record<string, ProcessInstanceState<unknown>>
 
-  const lines: string[] = []
+    const lines: string[] = []
 
-  // Format shared state (if any)
-  const sharedKeys = Object.keys(sharedState)
-  if (sharedKeys.length > 0) {
+    // Format shared state
     lines.push(JSON.stringify(sharedState, null, 2))
-  } else {
-    lines.push('{}')
-  }
 
-  // Format process statuses compactly
-  const processLines: string[] = []
-  for (const [name, proc] of Object.entries(processes)) {
-    let status: string
-    if (proc.done) {
-      status = 'done'
-    } else if (proc.action === null) {
-      status = 'idle'
-    } else {
-      status = `${proc.action}[${proc.pc}]`
+    // Format process statuses compactly
+    const processLines: string[] = []
+    for (const [name, proc] of Object.entries(processes)) {
+      let status: string
+      if (proc.done) {
+        status = 'done'
+      } else if (proc.action === null) {
+        status = 'idle'
+      } else {
+        status = `${proc.action}[${proc.pc}]`
+      }
+
+      // Include local state if it has any non-default values
+      const localKeys = Object.keys(proc.local as object)
+      if (localKeys.length > 0) {
+        const localStr = JSON.stringify(proc.local)
+        processLines.push(`  ${name}: ${status} ${localStr}`)
+      } else {
+        processLines.push(`  ${name}: ${status}`)
+      }
     }
 
-    // Include local state if it has any non-default values
-    const localKeys = Object.keys(proc.local as object)
-    if (localKeys.length > 0) {
-      const localStr = JSON.stringify(proc.local)
-      processLines.push(`  ${name}: ${status} ${localStr}`)
-    } else {
-      processLines.push(`  ${name}: ${status}`)
+    if (processLines.length > 0) {
+      lines.push('Processes:')
+      lines.push(...processLines)
     }
+
+    return lines.join('\n')
   }
 
-  if (processLines.length > 0) {
-    lines.push('Processes:')
-    lines.push(...processLines)
-  }
-
-  return lines.join('\n')
+  // Fallback for non-process models
+  return JSON.stringify(state, null, 2)
 }
 
 /**
@@ -507,9 +505,9 @@ interface OpLogEntry {
 }
 
 /**
- * State for entity-style process instances
+ * Internal state for process instances (not exposed to users)
  */
-interface ProcessEntityInstanceState<L> {
+interface ProcessInstanceState<L> {
   action: string | null // Current action being executed, or null if idle
   pc: number // Operation count within current action (shared reads + shared writes)
   local: L
@@ -518,13 +516,43 @@ interface ProcessEntityInstanceState<L> {
 }
 
 /**
- * Augmented state for entity-style processes
+ * Process status information exposed to invariants/prune/symmetry
+ */
+export interface ProcessStatus<L> {
+  /** Current action being executed, or null if idle */
+  action: string | null
+  /** Operation count within current action */
+  pc: number
+  /** Process-local state */
+  local: L
+  /** Whether process has terminated */
+  done: boolean
+}
+
+/**
+ * Context passed to invariants, prune, and symmetry functions.
+ * Provides access to both shared state and process metadata.
  */
 // biome-ignore lint/suspicious/noExplicitAny: ProcessEntityDef uses varying local types
-export type WithProcessEntities<S, P extends Record<string, ProcessEntityDef<S, any>>> = S & {
+export interface ModelContext<S, P extends Record<string, ProcessEntityDef<S, any>>> {
+  /** Shared state (what processes see) */
+  state: S
+  /** Process metadata (status, local state) */
+  processes: {
+    // biome-ignore lint/suspicious/noExplicitAny: Local type varies per process
+    [K in keyof P]: ProcessStatus<P[K] extends ProcessEntityDef<S, infer L> ? L : any>
+  }
+}
+
+/**
+ * Internal full state (shared + process instances)
+ */
+// biome-ignore lint/suspicious/noExplicitAny: ProcessEntityDef uses varying local types
+type InternalState<S, P extends Record<string, ProcessEntityDef<S, any>>> = {
+  __shared: S
   __processes: {
     // biome-ignore lint/suspicious/noExplicitAny: Local type varies per process
-    [K in keyof P]: ProcessEntityInstanceState<P[K] extends ProcessEntityDef<S, infer L> ? L : any>
+    [K in keyof P]: ProcessInstanceState<P[K] extends ProcessEntityDef<S, infer L> ? L : any>
   }
 }
 
@@ -635,8 +663,22 @@ function runWithYieldPoints<S extends object, L extends Record<string, unknown>>
 }
 
 /**
+ * Invariant definition for process models
+ */
+// biome-ignore lint/suspicious/noExplicitAny: ProcessEntityDef uses varying local types
+export interface ProcessInvariant<S, P extends Record<string, ProcessEntityDef<S, any>>> {
+  name: string
+  check: (ctx: ModelContext<S, P>) => boolean
+}
+
+/**
  * Create a model from entity-style process instances.
  * Each assignment in an action is a yield point where other processes can interleave.
+ *
+ * **State Separation:**
+ * - Processes only see the shared state (S)
+ * - Process metadata (__processes) is internal and hidden from processes
+ * - Invariants receive a context with both shared state and process info
  *
  * @example
  * const model = processEntityModel({
@@ -645,24 +687,52 @@ function runWithYieldPoints<S extends object, L extends Record<string, unknown>>
  *     worker: worker,
  *     incrementer: incrementer,
  *   },
- *   invariants: [...],
+ *   invariants: [
+ *     {
+ *       name: 'value is positive',
+ *       check: (ctx) => ctx.state.value >= 0,
+ *     },
+ *     {
+ *       name: 'worker is done implies value > 0',
+ *       check: (ctx) => ctx.processes.worker.done ? ctx.state.value > 0 : true,
+ *     },
+ *   ],
  * })
  */
 // biome-ignore lint/suspicious/noExplicitAny: ProcessEntityDef uses varying local types
 export function processEntityModel<S extends object, P extends Record<string, ProcessEntityDef<S, any>>>(config: {
   init: S
   processes: P
-  invariants: Model<WithProcessEntities<S, P>>['invariants']
-  prune?: Model<WithProcessEntities<S, P>>['prune']
-  symmetry?: Model<WithProcessEntities<S, P>>['symmetry']
-}): Model<WithProcessEntities<S, P>> {
-  type FullState = WithProcessEntities<S, P>
+  invariants: ProcessInvariant<S, P>[]
+  prune?: (ctx: ModelContext<S, P>) => boolean
+  symmetry?: (ctx: ModelContext<S, P>) => ModelContext<S, P>
+}): Model<InternalState<S, P>> {
+  type FullState = InternalState<S, P>
+  type Ctx = ModelContext<S, P>
+
+  // Convert internal state to context for invariants/prune/symmetry
+  function toContext(state: FullState): Ctx {
+    const processes = {} as Ctx['processes']
+    for (const [id, proc] of Object.entries(state.__processes)) {
+      const p = proc as ProcessInstanceState<unknown>
+      ;(processes as Record<string, ProcessStatus<unknown>>)[id] = {
+        action: p.action,
+        pc: p.pc,
+        local: p.local,
+        done: p.done,
+      }
+    }
+    return {
+      state: state.__shared,
+      processes,
+    }
+  }
 
   return {
     init: () => {
       const __processes = {} as FullState['__processes']
       for (const [id, proc] of Object.entries(config.processes)) {
-        ;(__processes as Record<string, ProcessEntityInstanceState<unknown>>)[id] = {
+        ;(__processes as Record<string, ProcessInstanceState<unknown>>)[id] = {
           action: null,
           pc: 0,
           local: structuredClone(proc.local),
@@ -670,13 +740,13 @@ export function processEntityModel<S extends object, P extends Record<string, Pr
           opLog: [],
         }
       }
-      return [{...config.init, __processes} as FullState]
+      return [{__shared: config.init, __processes} as FullState]
     },
 
     next: (state) => {
       // Pick a non-done process
       const activeIds = Object.keys(state.__processes).filter(
-        (id) => !(state.__processes as Record<string, ProcessEntityInstanceState<unknown>>)[id].done,
+        (id) => !(state.__processes as Record<string, ProcessInstanceState<unknown>>)[id].done,
       )
       if (activeIds.length === 0) {
         throw new GuardFailed() // No more active processes
@@ -684,7 +754,7 @@ export function processEntityModel<S extends object, P extends Record<string, Pr
 
       const processId = oneOf(activeIds)
       const proc = config.processes[processId]
-      const procState = (state.__processes as Record<string, ProcessEntityInstanceState<unknown>>)[processId]
+      const procState = (state.__processes as Record<string, ProcessInstanceState<unknown>>)[processId]
 
       // If not in an action, pick one (each action is a branch in the state tree)
       let actionName: string
@@ -697,13 +767,9 @@ export function processEntityModel<S extends object, P extends Record<string, Pr
 
       const actionFn = proc.actions[actionName]
 
-      // Extract shared state (without __processes)
-      const {__processes, ...sharedState} = state
-      const sharedStateTyped = sharedState as unknown as S
-
       // Run action with yield point tracking and operation log for replay
       const {nextState, nextLocal, yielded, terminated, newOpLog} = runWithYieldPoints(
-        sharedStateTyped,
+        state.__shared,
         procState.opLog as OpLogEntry[],
         procState.local as Record<string, unknown>,
         actionFn,
@@ -711,14 +777,12 @@ export function processEntityModel<S extends object, P extends Record<string, Pr
       )
 
       // Build next full state
-      const nextFullState = {
-        ...nextState,
+      const nextFullState: FullState = {
+        __shared: nextState,
         __processes: structuredClone(state.__processes),
-      } as FullState
+      }
 
-      const nextProcState = (nextFullState.__processes as Record<string, ProcessEntityInstanceState<unknown>>)[
-        processId
-      ]
+      const nextProcState = (nextFullState.__processes as Record<string, ProcessInstanceState<unknown>>)[processId]
       nextProcState.local = nextLocal
 
       if (terminated) {
@@ -744,8 +808,27 @@ export function processEntityModel<S extends object, P extends Record<string, Pr
       }
     },
 
-    invariants: config.invariants,
-    prune: config.prune,
-    symmetry: config.symmetry,
+    // Wrap invariants to use context
+    invariants: config.invariants.map((inv) => ({
+      name: inv.name,
+      check: (state: FullState) => inv.check(toContext(state)),
+    })),
+
+    // Wrap prune to use context
+    // biome-ignore lint/style/noNonNullAssertion: we're checking if prune is defined
+    prune: config.prune ? (state: FullState) => config.prune!(toContext(state)) : undefined,
+
+    // Wrap symmetry to use context and convert back to internal state
+    symmetry: config.symmetry
+      ? (state: FullState) => {
+          // biome-ignore lint/style/noNonNullAssertion: we're checking if symmetry is defined
+          const ctx = config.symmetry!(toContext(state))
+          // Convert context back to internal state (only shared state can change)
+          return {
+            __shared: ctx.state,
+            __processes: state.__processes,
+          }
+        }
+      : undefined,
   }
 }

@@ -31,8 +31,8 @@ run(
     init: {count: 0},
     processes: {counter: counterProcess},
     invariants: [
-      {name: 'count >= 0', check: (s) => s.count >= 0},
-      {name: 'count <= 5', check: (s) => s.count <= 5},
+      {name: 'count >= 0', check: (ctx) => ctx.state.count >= 0},
+      {name: 'count <= 5', check: (ctx) => ctx.state.count <= 5},
     ],
   }),
   {maxDepth: 10},
@@ -67,10 +67,10 @@ run(
     init: {account1: 100, account2: 100},
     processes: {transfer: transferProcess},
     invariants: [
-      {name: 'no negative balance', check: (s) => s.account1 >= 0 && s.account2 >= 0},
+      {name: 'no negative balance', check: (ctx) => ctx.state.account1 >= 0 && ctx.state.account2 >= 0},
       {
         name: 'total conserved when done',
-        check: (s) => (s.__processes.transfer.done ? s.account1 + s.account2 === 200 : true),
+        check: (ctx) => (ctx.processes.transfer.done ? ctx.state.account1 + ctx.state.account2 === 200 : true),
       },
     ],
   }),
@@ -112,8 +112,8 @@ run(
       dec: decrementer,
     },
     invariants: [
-      {name: 'value >= 0', check: (s) => s.value >= 0},
-      {name: 'value <= 5', check: (s) => s.value <= 5},
+      {name: 'value >= 0', check: (ctx) => ctx.state.value >= 0},
+      {name: 'value <= 5', check: (ctx) => ctx.state.value <= 5},
     ],
   }),
   {maxDepth: 10},

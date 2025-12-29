@@ -68,7 +68,7 @@ run(
     invariants: [
       {
         name: 'both done implies value is 2',
-        check: (s) => (s.__processes.worker.done && s.__processes.incrementer.done ? s.value === 2 : true),
+        check: (ctx) => (ctx.processes.worker.done && ctx.processes.incrementer.done ? ctx.state.value === 2 : true),
       },
     ],
   }),
@@ -120,9 +120,9 @@ run(
     invariants: [
       {
         name: 'reads should be consistent (firstRead === secondRead)',
-        check: (s) =>
-          s.__processes.reader.done
-            ? s.__processes.reader.local.firstRead === s.__processes.reader.local.secondRead
+        check: (ctx) =>
+          ctx.processes.reader.done
+            ? ctx.processes.reader.local.firstRead === ctx.processes.reader.local.secondRead
             : true,
       },
     ],
