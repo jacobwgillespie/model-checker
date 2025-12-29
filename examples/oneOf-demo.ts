@@ -1,4 +1,4 @@
-import {type Model, oneOf, run} from './checker'
+import {type Model, oneOf, run} from '../src'
 
 // =============================================================================
 // Demo: Using oneOf() for non-deterministic choices

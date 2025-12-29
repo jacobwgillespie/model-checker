@@ -1,0 +1,751 @@
+/**
+ * A transition from one state to another, with an action label
+ */
+export interface Transition<S> {
+  action: string
+  state: S
+}
+
+/**
+ * A model to check, parameterized by state type S
+ */
+export interface Model<S> {
+  /** Initial state(s) to start exploration from */
+  init: () => S[]
+
+  /**
+   * Generate transitions from a given state.
+   * Can return a single transition, an array of transitions, or use oneOf() for non-determinism.
+   * All combinations from oneOf() calls are automatically enumerated.
+   */
+  next: (state: S) => Transition<S> | Transition<S>[]
+
+  /** Invariants that must hold for every reachable state */
+  invariants: Array<{
+    name: string
+    check: (state: S) => boolean
+  }>
+
+  /**
+   * Optional state pruning - return false to prune a state from exploration.
+   * Unlike invariants, pruned states don't cause failures, they're just not explored.
+   */
+  prune?: (state: S) => boolean
+
+  /**
+   * Optional symmetry reduction - map a state to its canonical representative.
+   * States that map to the same canonical form are considered equivalent.
+   */
+  symmetry?: (state: S) => S
+}
+
+/**
+ * A step in a trace, showing what action led to what state
+ */
+export interface TraceStep<S> {
+  action: string | null // null for initial state
+  state: S
+}
+
+/**
+ * Result of model checking
+ */
+export type CheckResult<S> =
+  | {ok: true; statesExplored: number; maxDepthReached: number}
+  | {
+      ok: false
+      violation: string
+      trace: TraceStep<S>[]
+      statesExplored: number
+    }
+
+/**
+ * Options for the checker
+ */
+export interface CheckOptions {
+  /** Maximum depth to explore (default: 100) */
+  maxDepth?: number
+  /** Maximum states to explore (default: 10000) */
+  maxStates?: number
+}
+
+// =============================================================================
+// Non-determinism and guards
+// =============================================================================
+
+/** Thrown when a guard condition fails - abandons current path */
+class GuardFailed extends Error {
+  constructor() {
+    super('Guard failed')
+    this.name = 'GuardFailed'
+  }
+}
+
+/** Current non-determinism context (set during next() execution) */
+let currentNonDet: NonDet | null = null
+
+class NonDet {
+  private path: number[] = []
+  private points: number[] = []
+  private index = 0
+
+  /** Pick one value non-deterministically. All combinations are explored. */
+  oneOf<T>(values: T[]): T {
+    if (values.length === 0) {
+      throw new GuardFailed() // Empty choices = no valid path
+    }
+    if (values.length === 1) {
+      return values[0]
+    }
+
+    const i = this.index++
+    if (i < this.path.length) {
+      // Replaying - use recorded choice
+      return values[this.path[i]]
+    }
+    // New choice point
+    this.points.push(values.length)
+    this.path.push(0)
+    return values[0]
+  }
+
+  /** Reset for next run */
+  reset(): void {
+    this.index = 0
+  }
+
+  /** Advance to next path. Returns false if exhausted. */
+  advance(): boolean {
+    let i = this.path.length - 1
+    while (i >= 0 && ++this.path[i] >= this.points[i]) {
+      i--
+    }
+    if (i < 0) return false
+
+    // Trim - future choice points may differ
+    this.path.length = i + 1
+    this.points.length = i + 1
+    return true
+  }
+}
+
+/**
+ * Non-deterministically choose one of the given values.
+ * Must be called within a model's next() function.
+ * The checker will explore all possible combinations.
+ *
+ * @example
+ * next: (state) => {
+ *   const delta = oneOf([-1, 0, 1]);
+ *   return { action: `add ${delta}`, state: { count: state.count + delta } };
+ * }
+ */
+export function oneOf<T extends unknown[]>(values: T): T[number] {
+  if (!currentNonDet) {
+    throw new Error("oneOf() must be called within a model's next() function")
+  }
+  return currentNonDet.oneOf(values)
+}
+
+/**
+ * Guard condition - if false, abandons this path (not an error, just not explored).
+ * Use for preconditions/guards on actions.
+ *
+ * @example
+ * next: (state) => {
+ *   const action = oneOf(["increment", "decrement"]);
+ *   if (action === "decrement") {
+ *     when(state.count > 0); // Only valid if count > 0
+ *   }
+ *   // ...
+ * }
+ */
+export function when(condition: boolean): asserts condition {
+  if (!condition) {
+    throw new GuardFailed()
+  }
+}
+
+/**
+ * Sentinel error to signal a process is done (should terminate).
+ */
+class ProcessDone extends Error {
+  constructor() {
+    super('Process done')
+    this.name = 'ProcessDone'
+  }
+}
+
+/**
+ * Explicitly terminate a process. Call this when a process has completed its work.
+ * Without calling done(), a process will keep executing actions indefinitely.
+ *
+ * @example
+ * const worker = process<State>()({
+ *   actions: {
+ *     work: (s) => {
+ *       when(s.tasksRemaining > 0)
+ *       s.tasksRemaining -= 1
+ *       if (s.tasksRemaining === 0) {
+ *         done()  // Process terminates
+ *       }
+ *     },
+ *   },
+ * })
+ */
+export function done(): never {
+  throw new ProcessDone()
+}
+
+/**
+ * Run a function that may use oneOf()/when(), returning all possible results.
+ * Paths that fail guards are silently dropped.
+ */
+function runAllNonDet<T>(fn: () => T): T[] {
+  const nd = new NonDet()
+  const results: T[] = []
+
+  do {
+    nd.reset()
+    currentNonDet = nd
+    try {
+      results.push(fn())
+    } catch (e) {
+      if (!(e instanceof GuardFailed)) throw e
+      // Guard failed - skip this path
+    } finally {
+      currentNonDet = null
+    }
+  } while (nd.advance())
+
+  return results
+}
+
+// =============================================================================
+// Model checker
+// =============================================================================
+
+/**
+ * Check a model using BFS exploration
+ */
+export function check<S>(
+  model: Model<S>,
+  options: CheckOptions = {},
+  stateKey: (state: S) => string = JSON.stringify,
+): CheckResult<S> {
+  const maxDepth = options.maxDepth ?? 100
+  const maxStates = options.maxStates ?? 10000
+
+  const symmetry = model.symmetry ?? ((s: S) => s)
+  const prune = model.prune ?? (() => true)
+
+  // Track visited states (using canonical form) and their traces
+  const visited = new Set<string>()
+
+  // BFS queue: [state, trace to reach it]
+  const queue: Array<[S, TraceStep<S>[]]> = []
+
+  let maxDepthReached = 0
+
+  // Initialize with starting states
+  for (const state of model.init()) {
+    // Apply pruning
+    if (!prune(state)) continue
+
+    // Apply symmetry reduction for visited tracking
+    const canonical = symmetry(state)
+    const key = stateKey(canonical)
+
+    if (!visited.has(key)) {
+      visited.add(key)
+      const trace: TraceStep<S>[] = [{action: null, state}]
+      queue.push([state, trace])
+    }
+  }
+
+  let statesExplored = 0
+
+  while (queue.length > 0 && statesExplored < maxStates) {
+    const entry = queue.shift()
+    if (!entry) break
+    const [state, trace] = entry
+    statesExplored++
+    maxDepthReached = Math.max(maxDepthReached, trace.length)
+
+    // Check all invariants
+    for (const inv of model.invariants) {
+      if (!inv.check(state)) {
+        return {ok: false, violation: inv.name, trace, statesExplored}
+      }
+    }
+
+    // Don't expand beyond max depth
+    if (trace.length >= maxDepth) continue
+
+    // Generate all transitions (handling oneOf non-determinism and guards)
+    const allTransitions = runAllNonDet(() => model.next(state))
+
+    // Flatten and deduplicate transitions
+    const seenTransitions = new Set<string>()
+    for (const result of allTransitions) {
+      const transitions = Array.isArray(result) ? result : [result]
+
+      for (const {action, state: nextState} of transitions) {
+        // Deduplicate identical transitions from oneOf exploration
+        const transitionKey = stateKey(nextState)
+        if (seenTransitions.has(transitionKey)) continue
+        seenTransitions.add(transitionKey)
+
+        // Apply pruning
+        if (!prune(nextState)) continue
+
+        // Apply symmetry reduction for visited tracking
+        const canonical = symmetry(nextState)
+        const key = stateKey(canonical)
+
+        if (!visited.has(key)) {
+          visited.add(key)
+          const nextTrace: TraceStep<S>[] = [...trace, {action, state: nextState}]
+          queue.push([nextState, nextTrace])
+        }
+      }
+    }
+  }
+
+  return {ok: true, statesExplored, maxDepthReached}
+}
+
+/**
+ * Format a process-based state in a clean, readable way.
+ * Separates shared state from process statuses.
+ */
+function formatProcessState<S>(state: S): string {
+  if (typeof state !== 'object' || state === null) {
+    return JSON.stringify(state, null, 2)
+  }
+
+  const stateObj = state as Record<string, unknown>
+  if (!('__processes' in stateObj)) {
+    return JSON.stringify(state, null, 2)
+  }
+
+  const {__processes, ...sharedState} = stateObj
+  const processes = __processes as Record<string, ProcessEntityInstanceState<unknown>>
+
+  const lines: string[] = []
+
+  // Format shared state (if any)
+  const sharedKeys = Object.keys(sharedState)
+  if (sharedKeys.length > 0) {
+    lines.push(JSON.stringify(sharedState, null, 2))
+  } else {
+    lines.push('{}')
+  }
+
+  // Format process statuses compactly
+  const processLines: string[] = []
+  for (const [name, proc] of Object.entries(processes)) {
+    let status: string
+    if (proc.done) {
+      status = 'done'
+    } else if (proc.action === null) {
+      status = 'idle'
+    } else {
+      status = `${proc.action}[${proc.pc}]`
+    }
+
+    // Include local state if it has any non-default values
+    const localKeys = Object.keys(proc.local as object)
+    if (localKeys.length > 0) {
+      const localStr = JSON.stringify(proc.local)
+      processLines.push(`  ${name}: ${status} ${localStr}`)
+    } else {
+      processLines.push(`  ${name}: ${status}`)
+    }
+  }
+
+  if (processLines.length > 0) {
+    lines.push('Processes:')
+    lines.push(...processLines)
+  }
+
+  return lines.join('\n')
+}
+
+/**
+ * Pretty print a trace for debugging
+ */
+export function formatTrace<S>(trace: TraceStep<S>[], formatState: (state: S) => string = formatProcessState): string {
+  const lines: string[] = []
+
+  for (let i = 0; i < trace.length; i++) {
+    const step = trace[i]
+    if (i === 0) {
+      lines.push(`[Initial State]`)
+    } else {
+      lines.push(`  ↓ ${step.action}`)
+    }
+    lines.push(indent(2, formatState(step.state)))
+  }
+
+  return lines.join('\n')
+}
+
+function indent(depth: number, message: string): string {
+  const pad = ' '.repeat(depth)
+  return message
+    .split('\n')
+    .map((line) => pad + line)
+    .join('\n')
+}
+
+/**
+ * Run check() and print the result to console.
+ */
+export function run<S>(
+  name: string,
+  model: Model<S>,
+  options: CheckOptions & {
+    formatState?: (state: S) => string
+    stateKey?: (state: S) => string
+  } = {},
+): CheckResult<S> {
+  const {formatState, stateKey, ...checkOptions} = options
+
+  console.log(name)
+  console.log('-'.repeat(60))
+
+  const result = check(model, checkOptions, stateKey)
+
+  if (result.ok) {
+    console.log(`✓ All invariants hold!`)
+    console.log(`  States explored: ${result.statesExplored}`)
+    console.log(`  Max depth: ${result.maxDepthReached}`)
+  } else {
+    console.log(`✗ Violation: ${result.violation}`)
+    console.log()
+    console.log('Trace:')
+    console.log(formatTrace(result.trace, formatState))
+  }
+
+  console.log()
+  return result
+}
+
+// =============================================================================
+// Process-based model (automatic yield points on assignments)
+// =============================================================================
+
+/**
+ * Sentinel error to signal a yield point
+ */
+class YieldPoint extends Error {
+  constructor() {
+    super('Yield point reached')
+    this.name = 'YieldPoint'
+  }
+}
+
+/**
+ * Definition of an entity-style process
+ */
+export interface ProcessEntityDef<S, L> {
+  local: L
+  actions: Record<string, (state: S, local: L) => void>
+}
+
+/**
+ * Define a process with entity-like syntax.
+ *
+ * **Process Lifecycle:**
+ * - Processes stay alive and can execute actions repeatedly
+ * - Each action is a branch in the state tree (explored via BFS)
+ * - Guards (when()) prune which actions can run
+ * - Call done() to explicitly terminate a process
+ *
+ * **Yield Points (on SHARED state access):**
+ * - Every READ from shared state → yield (other processes can modify it)
+ * - Every WRITE to shared state → yield (other processes can observe it)
+ *
+ * **Local state is "free" (no yields):**
+ * - Local reads/writes don't yield (invisible to other processes)
+ *
+ * @example
+ * const worker = process<State>()({
+ *   local: { count: 0 },
+ *   actions: {
+ *     increment: (s, local) => {
+ *       when(s.value < 10)      // Guard - prunes if false
+ *       s.value += 1            // Yield on read+write
+ *       local.count += 1        // No yield (local)
+ *     },
+ *     finish: (s, local) => {
+ *       when(local.count >= 3)  // Guard
+ *       done()                  // Explicitly terminate process
+ *     },
+ *   },
+ * })
+ */
+export function process<S extends object>() {
+  // biome-ignore lint/complexity/useArrowFunction: Curried function needed for generic type inference
+  return function <L extends Record<string, unknown> = Record<string, never>>(config: {
+    local?: L
+    actions: Record<string, (state: S, local: L) => void>
+  }): ProcessEntityDef<S, L> {
+    return {
+      local: (config.local ?? {}) as L,
+      actions: config.actions,
+    }
+  }
+}
+
+/**
+ * An operation in the replay log (read or write with its value)
+ */
+interface OpLogEntry {
+  value: unknown
+}
+
+/**
+ * State for entity-style process instances
+ */
+interface ProcessEntityInstanceState<L> {
+  action: string | null // Current action being executed, or null if idle
+  pc: number // Operation count within current action (shared reads + shared writes)
+  local: L
+  done: boolean
+  opLog: OpLogEntry[] // Log of shared state operation values for replay
+}
+
+/**
+ * Augmented state for entity-style processes
+ */
+// biome-ignore lint/suspicious/noExplicitAny: ProcessEntityDef uses varying local types
+export type WithProcessEntities<S, P extends Record<string, ProcessEntityDef<S, any>>> = S & {
+  __processes: {
+    // biome-ignore lint/suspicious/noExplicitAny: Local type varies per process
+    [K in keyof P]: ProcessEntityInstanceState<P[K] extends ProcessEntityDef<S, infer L> ? L : any>
+  }
+}
+
+/**
+ * Run a process action with yield point tracking and operation logging.
+ *
+ * Yield points occur on SHARED state access only:
+ * - Every READ from shared state (other processes can modify it)
+ * - Every WRITE to shared state (other processes can observe it)
+ *
+ * Local state access is "free" (no yields) - it's invisible to other processes.
+ *
+ * Operation log ensures consistent replay:
+ * - Operations 1..targetPc-1: replay using logged values
+ * - Operation targetPc: live operation, uses current state
+ * - Operation targetPc+1: yield before executing
+ *
+ * @param currentState - Current shared state (may have changed since last yield)
+ * @param opLog - Log of previous operation values for replay
+ * @param local - Preserved local state from last yield
+ * @param action - The action function to run
+ * @param targetPc - Number of operations to replay before yielding
+ */
+function runWithYieldPoints<S extends object, L extends Record<string, unknown>>(
+  currentState: S,
+  opLog: OpLogEntry[],
+  local: L,
+  action: (state: S, local: L) => void,
+  targetPc: number,
+): {nextState: S; nextLocal: L; yielded: boolean; terminated: boolean; newOpLog: OpLogEntry[]} {
+  let operationCount = 0
+  const stateWork = structuredClone(currentState)
+  const localWork = structuredClone(local)
+  const newOpLog: OpLogEntry[] = []
+
+  // Shared state proxy: yields on READS and WRITES
+  const stateProxy = new Proxy(stateWork, {
+    get(target, prop, receiver) {
+      // Skip symbol properties (internal JS stuff)
+      if (typeof prop === 'symbol') {
+        return Reflect.get(target, prop, receiver)
+      }
+
+      operationCount++
+
+      // Should we yield BEFORE this read?
+      if (operationCount > targetPc) {
+        throw new YieldPoint()
+      }
+
+      // Operations 1..targetPc-1: replay using logged values
+      if (operationCount <= opLog.length) {
+        const loggedValue = opLog[operationCount - 1].value
+        newOpLog.push({value: loggedValue})
+        return loggedValue
+      }
+
+      // New operation (operationCount === targetPc or first time): use live value
+      const liveValue = Reflect.get(target, prop, receiver)
+      newOpLog.push({value: liveValue})
+      return liveValue
+    },
+    set(target, prop, value) {
+      operationCount++
+
+      // Always write to working copy
+      Reflect.set(target, prop, value)
+
+      // Log the written value
+      newOpLog.push({value})
+
+      // Should we yield AFTER this write?
+      if (operationCount > targetPc) {
+        throw new YieldPoint()
+      }
+
+      return true
+    },
+  })
+
+  // Local state proxy: NO yields (local state is per-process, invisible to others)
+  // Local reads and writes are "free" - they happen atomically from other processes' POV
+  const localProxy = new Proxy(localWork, {
+    get(target, prop, receiver) {
+      return Reflect.get(target, prop, receiver)
+    },
+    set(target, prop, value) {
+      // Just write, no yield - local state is invisible to other processes
+      return Reflect.set(target, prop, value)
+    },
+  })
+
+  try {
+    action(stateProxy, localProxy)
+    // Action completed without yielding or terminating
+    return {nextState: stateWork, nextLocal: localWork, yielded: false, terminated: false, newOpLog}
+  } catch (e) {
+    if (e instanceof YieldPoint) {
+      // Yielded - return the operation log for future replay
+      return {nextState: stateWork, nextLocal: localWork, yielded: true, terminated: false, newOpLog}
+    }
+    if (e instanceof ProcessDone) {
+      // Process explicitly terminated with done()
+      return {nextState: stateWork, nextLocal: localWork, yielded: false, terminated: true, newOpLog}
+    }
+    throw e // Re-throw guards and other errors
+  }
+}
+
+/**
+ * Create a model from entity-style process instances.
+ * Each assignment in an action is a yield point where other processes can interleave.
+ *
+ * @example
+ * const model = processEntityModel({
+ *   init: { value: 0 },
+ *   processes: {
+ *     worker: worker,
+ *     incrementer: incrementer,
+ *   },
+ *   invariants: [...],
+ * })
+ */
+// biome-ignore lint/suspicious/noExplicitAny: ProcessEntityDef uses varying local types
+export function processEntityModel<S extends object, P extends Record<string, ProcessEntityDef<S, any>>>(config: {
+  init: S
+  processes: P
+  invariants: Model<WithProcessEntities<S, P>>['invariants']
+  prune?: Model<WithProcessEntities<S, P>>['prune']
+  symmetry?: Model<WithProcessEntities<S, P>>['symmetry']
+}): Model<WithProcessEntities<S, P>> {
+  type FullState = WithProcessEntities<S, P>
+
+  return {
+    init: () => {
+      const __processes = {} as FullState['__processes']
+      for (const [id, proc] of Object.entries(config.processes)) {
+        ;(__processes as Record<string, ProcessEntityInstanceState<unknown>>)[id] = {
+          action: null,
+          pc: 0,
+          local: structuredClone(proc.local),
+          done: false,
+          opLog: [],
+        }
+      }
+      return [{...config.init, __processes} as FullState]
+    },
+
+    next: (state) => {
+      // Pick a non-done process
+      const activeIds = Object.keys(state.__processes).filter(
+        (id) => !(state.__processes as Record<string, ProcessEntityInstanceState<unknown>>)[id].done,
+      )
+      if (activeIds.length === 0) {
+        throw new GuardFailed() // No more active processes
+      }
+
+      const processId = oneOf(activeIds)
+      const proc = config.processes[processId]
+      const procState = (state.__processes as Record<string, ProcessEntityInstanceState<unknown>>)[processId]
+
+      // If not in an action, pick one (each action is a branch in the state tree)
+      let actionName: string
+      if (procState.action === null) {
+        actionName = oneOf(Object.keys(proc.actions))
+      } else {
+        // Continue the in-progress action
+        actionName = procState.action
+      }
+
+      const actionFn = proc.actions[actionName]
+
+      // Extract shared state (without __processes)
+      const {__processes, ...sharedState} = state
+      const sharedStateTyped = sharedState as unknown as S
+
+      // Run action with yield point tracking and operation log for replay
+      const {nextState, nextLocal, yielded, terminated, newOpLog} = runWithYieldPoints(
+        sharedStateTyped,
+        procState.opLog as OpLogEntry[],
+        procState.local as Record<string, unknown>,
+        actionFn,
+        procState.pc,
+      )
+
+      // Build next full state
+      const nextFullState = {
+        ...nextState,
+        __processes: structuredClone(state.__processes),
+      } as FullState
+
+      const nextProcState = (nextFullState.__processes as Record<string, ProcessEntityInstanceState<unknown>>)[
+        processId
+      ]
+      nextProcState.local = nextLocal
+
+      if (terminated) {
+        // Process explicitly called done() - mark as terminated
+        nextProcState.action = null
+        nextProcState.pc = 0
+        nextProcState.opLog = []
+        nextProcState.done = true
+        return {action: `${processId}:${actionName}[done]`, state: nextFullState}
+      } else if (yielded) {
+        // Yielded - save operation log for replay and continue this action next time
+        nextProcState.action = actionName
+        nextProcState.pc++
+        nextProcState.opLog = newOpLog
+        return {action: `${processId}:${actionName}[${nextProcState.pc}]`, state: nextFullState}
+      } else {
+        // Action completed (but process not terminated) - reset for next action
+        nextProcState.action = null
+        nextProcState.pc = 0
+        nextProcState.opLog = []
+        // Process stays alive - can execute more actions!
+        return {action: `${processId}:${actionName}`, state: nextFullState}
+      }
+    },
+
+    invariants: config.invariants,
+    prune: config.prune,
+    symmetry: config.symmetry,
+  }
+}

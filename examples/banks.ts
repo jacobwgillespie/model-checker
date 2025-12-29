@@ -1,4 +1,4 @@
-import {type Model, run, type Transition} from './checker'
+import {type Model, run, type Transition} from '../src'
 
 // =============================================================================
 // Example: Two processes competing for a mutex
