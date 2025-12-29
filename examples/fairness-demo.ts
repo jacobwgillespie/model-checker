@@ -51,16 +51,7 @@ function formatState(state: unknown): string {
   const obj = state as Record<string, unknown>
   if ('__shared' in obj && '__processes' in obj) {
     const shared = obj.__shared as Record<string, unknown>
-    const processes = obj.__processes as Record<string, {action: string | null; done: boolean; pc: number}>
-
-    const sharedStr = JSON.stringify(shared)
-    const procParts: string[] = []
-    for (const [name, proc] of Object.entries(processes)) {
-      const status = proc.done ? 'done' : proc.action ? `${proc.action}[${proc.pc}]` : 'idle'
-      procParts.push(`${name}:${status}`)
-    }
-
-    return `${sharedStr} [${procParts.join(', ')}]`
+    return JSON.stringify(shared)
   }
 
   return JSON.stringify(state)

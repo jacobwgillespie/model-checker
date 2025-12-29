@@ -487,41 +487,7 @@ function formatProcessState<S>(state: S): string {
   // Check for new internal state format (__shared + __processes)
   if ('__shared' in stateObj && '__processes' in stateObj) {
     const sharedState = stateObj.__shared
-    const processes = stateObj.__processes as Record<string, ProcessInstanceState<unknown>>
-
-    const lines: string[] = []
-
-    // Format shared state
-    lines.push(JSON.stringify(sharedState, null, 2))
-
-    // Format process statuses compactly
-    const processLines: string[] = []
-    for (const [name, proc] of Object.entries(processes)) {
-      let status: string
-      if (proc.done) {
-        status = 'done'
-      } else if (proc.action === null) {
-        status = 'idle'
-      } else {
-        status = `${proc.action}[${proc.pc}]`
-      }
-
-      // Include local state if it has any non-default values
-      const localKeys = Object.keys(proc.local as object)
-      if (localKeys.length > 0) {
-        const localStr = JSON.stringify(proc.local)
-        processLines.push(`  ${name}: ${status} ${localStr}`)
-      } else {
-        processLines.push(`  ${name}: ${status}`)
-      }
-    }
-
-    if (processLines.length > 0) {
-      lines.push('Processes:')
-      lines.push(...processLines)
-    }
-
-    return lines.join('\n')
+    return JSON.stringify(sharedState, null, 2)
   }
 
   // Fallback for non-process models
@@ -900,14 +866,13 @@ export function processEntityModel<S extends object, P extends Record<string, Pr
   }
 
   /**
-   * Execute one step of an action for a process.
-   * Returns a transition if successful, or throws GuardFailed if the action can't run.
-   * Handles auto-chaining when action completes by recursively trying next actions.
+   * Execute steps for a process until we hit a yield point or termination.
+   * Uses a loop instead of recursion to avoid stack depth issues with large state spaces.
+   * When an action completes, we immediately pick the next action (via oneOf) and continue.
    *
    * @param state - Current full state
    * @param processId - ID of the process to execute
-   * @param actionName - Name of the action to execute
-   * @param actionLabel - Label prefix for the transition (for chained actions)
+   * @param initialActionName - Name of the action to start with
    * @param procState - Current process state
    * @param proc - Process definition
    * @param isNewAction - Whether this is starting a new action (vs continuing)
@@ -915,77 +880,78 @@ export function processEntityModel<S extends object, P extends Record<string, Pr
   function executeStep(
     state: FullState,
     processId: string,
-    actionName: string,
-    actionLabel: string,
+    initialActionName: string,
     procState: ProcessInstanceState<unknown>,
     proc: ProcessEntityDef<S, Record<string, unknown>>,
     isNewAction: boolean,
   ): Transition<FullState> {
-    const initialLocal = isNewAction
-      ? (procState.local as Record<string, unknown>)
-      : (procState.initialLocal as Record<string, unknown>)
+    // Track current execution state (mutated as we chain through actions)
+    let currentState = state
+    let currentProcState = procState
+    let currentActionName = initialActionName
+    let currentIsNew = isNewAction
+    let actionLabel = `${processId}:${initialActionName}`
 
-    const actionFn = proc.actions[actionName]
+    // Loop until we yield or terminate
+    while (true) {
+      const initialLocal = currentIsNew
+        ? (currentProcState.local as Record<string, unknown>)
+        : (currentProcState.initialLocal as Record<string, unknown>)
 
-    // Run action with yield point tracking
-    // Note: any oneOf() calls inside the action will be handled by the outer
-    // runAllNonDet in check()/explore() - we don't wrap here to avoid nesting
-    const {nextState, nextLocal, yielded, terminated, newOpLog} = runWithYieldPoints(
-      state.__shared,
-      procState.opLog as OpLogEntry[],
-      initialLocal,
-      actionFn,
-      procState.pc,
-    )
+      const actionFn = proc.actions[currentActionName]
 
-    // Build next full state
-    const nextFullState: FullState = {
-      __shared: nextState,
-      __processes: structuredClone(state.__processes),
-    }
-
-    const nextProcState = (nextFullState.__processes as Record<string, ProcessInstanceState<unknown>>)[processId]
-    nextProcState.local = nextLocal
-
-    if (terminated) {
-      // Process explicitly called done() - mark as terminated
-      nextProcState.action = null
-      nextProcState.pc = 0
-      nextProcState.opLog = []
-      nextProcState.initialLocal = nextLocal
-      nextProcState.done = true
-      return {action: `${actionLabel}[done]`, state: nextFullState}
-    } else if (yielded) {
-      // Yielded - save state for continuation
-      nextProcState.action = actionName
-      nextProcState.pc++
-      nextProcState.opLog = newOpLog
-      nextProcState.initialLocal = structuredClone(initialLocal)
-      return {action: `${actionLabel}[${nextProcState.pc}]`, state: nextFullState}
-    } else {
-      // Action completed - AUTO-CHAIN to next action!
-      // Reset process state for next action
-      nextProcState.action = null
-      nextProcState.pc = 0
-      nextProcState.opLog = []
-      nextProcState.initialLocal = nextLocal
-
-      // Try to chain to each possible next action of this process
-      // Use oneOf to branch - the outer runAllNonDet will explore all possibilities
-      const nextActionNames = Object.keys(proc.actions)
-      const nextActionName = oneOf(nextActionNames)
-
-      // Recursively execute the next action
-      // If all actions fail guards, GuardFailed will propagate up
-      return executeStep(
-        nextFullState,
-        processId,
-        nextActionName,
-        `${actionLabel} → ${processId}:${nextActionName}`,
-        nextProcState,
-        proc,
-        true, // This is starting a new action
+      // Run action with yield point tracking
+      const {nextState, nextLocal, yielded, terminated, newOpLog} = runWithYieldPoints(
+        currentState.__shared,
+        currentProcState.opLog as OpLogEntry[],
+        initialLocal,
+        actionFn,
+        currentProcState.pc,
       )
+
+      // Build next full state
+      const nextFullState: FullState = {
+        __shared: nextState,
+        __processes: structuredClone(currentState.__processes),
+      }
+
+      const nextProcState = (nextFullState.__processes as Record<string, ProcessInstanceState<unknown>>)[processId]
+      nextProcState.local = nextLocal
+
+      if (terminated) {
+        // Process explicitly called done() - mark as terminated
+        nextProcState.action = null
+        nextProcState.pc = 0
+        nextProcState.opLog = []
+        nextProcState.initialLocal = nextLocal
+        nextProcState.done = true
+        return {action: `${actionLabel}[done]`, state: nextFullState}
+      } else if (yielded) {
+        // Yielded - save state for continuation
+        nextProcState.action = currentActionName
+        nextProcState.pc++
+        nextProcState.opLog = newOpLog
+        nextProcState.initialLocal = structuredClone(initialLocal)
+        return {action: `${actionLabel}[${nextProcState.pc}]`, state: nextFullState}
+      } else {
+        // Action completed without yielding - chain to next action
+        // Reset process state for next action
+        nextProcState.action = null
+        nextProcState.pc = 0
+        nextProcState.opLog = []
+        nextProcState.initialLocal = nextLocal
+
+        // Pick next action using oneOf (outer runAllNonDet explores all branches)
+        const nextActionNames = Object.keys(proc.actions)
+        const nextActionName = oneOf(nextActionNames)
+
+        // Update loop variables and continue
+        currentState = nextFullState
+        currentProcState = nextProcState
+        currentActionName = nextActionName
+        currentIsNew = true
+        actionLabel = `${actionLabel} → ${processId}:${nextActionName}`
+      }
     }
   }
 
@@ -1025,27 +991,11 @@ export function processEntityModel<S extends object, P extends Record<string, Pr
 
       if (procState.action !== null) {
         // Process is mid-action - continue it
-        return executeStep(
-          state,
-          processId,
-          procState.action,
-          `${processId}:${procState.action}`,
-          procState,
-          proc,
-          false, // Continuing existing action
-        )
+        return executeStep(state, processId, procState.action, procState, proc, false)
       } else {
-        // Process is idle - pick an action using oneOf
+        // Pick an action using oneOf
         const actionName = oneOf(Object.keys(proc.actions))
-        return executeStep(
-          state,
-          processId,
-          actionName,
-          `${processId}:${actionName}`,
-          procState,
-          proc,
-          true, // Starting new action
-        )
+        return executeStep(state, processId, actionName, procState, proc, true)
       }
     },
 
