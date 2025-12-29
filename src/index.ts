@@ -20,8 +20,17 @@ export interface Model<S> {
    */
   next: (state: S) => Transition<S> | Transition<S>[]
 
-  /** Invariants that must hold for every reachable state */
+  /** Invariants (safety properties) that must hold for every reachable state */
   invariants: Array<{
+    name: string
+    check: (state: S) => boolean
+  }>
+
+  /**
+   * Liveness properties - conditions that must eventually become true on every path.
+   * Unlike invariants, liveness is checked per-path and can be filtered by fairness.
+   */
+  liveness?: Array<{
     name: string
     check: (state: S) => boolean
   }>
@@ -48,16 +57,35 @@ export interface TraceStep<S> {
 }
 
 /**
+ * Result of a liveness property check
+ */
+export type LivenessResult<S> = {status: 'satisfied'} | {status: 'inconclusive'; trace: TraceStep<S>[]; reason: string}
+
+/**
  * Result of model checking
  */
 export type CheckResult<S> =
-  | {ok: true; statesExplored: number; maxDepthReached: number}
+  | {
+      ok: true
+      statesExplored: number
+      maxDepthReached: number
+      liveness?: Record<string, LivenessResult<S>>
+    }
   | {
       ok: false
       violation: string
       trace: TraceStep<S>[]
       statesExplored: number
+      liveness?: Record<string, LivenessResult<S>>
     }
+
+/**
+ * Fairness mode for liveness checking
+ * - 'none': No fairness constraints (default)
+ * - 'weak': All continuously enabled processes must eventually run
+ * - 'strong': All repeatedly enabled processes must eventually run
+ */
+export type FairnessMode = 'none' | 'weak' | 'strong'
 
 /**
  * Options for the checker
@@ -67,6 +95,12 @@ export interface CheckOptions {
   maxDepth?: number
   /** Maximum states to explore (default: 10000) */
   maxStates?: number
+  /**
+   * Fairness mode for liveness checking.
+   * Only affects liveness properties, not invariants.
+   * Default: 'none'
+   */
+  fairness?: FairnessMode
 }
 
 // =============================================================================
@@ -270,6 +304,53 @@ function runAllNonDet<T>(fn: () => T): T[] {
 // =============================================================================
 
 /**
+ * Entry in the BFS queue, tracking liveness satisfaction per path
+ */
+interface QueueEntry<S> {
+  state: S
+  trace: TraceStep<S>[]
+  /** For each liveness property, whether it was ever satisfied on this path */
+  livenessSatisfied: boolean[]
+  /** For process-based models: which processes have run on this path */
+  processesRun: Set<string>
+}
+
+/**
+ * Check if a path is fair according to the fairness mode.
+ * For process-based models, checks if all active processes have run.
+ */
+function isPathFair<S>(state: S, processesRun: Set<string>, fairness: FairnessMode): boolean {
+  if (fairness === 'none') return true
+
+  // Check if this is a process-based model (has __processes)
+  if (typeof state !== 'object' || state === null) return true
+  const stateObj = state as Record<string, unknown>
+  if (!('__processes' in stateObj)) return true
+
+  const processes = stateObj.__processes as Record<string, {done: boolean}>
+
+  // For weak and strong fairness: all non-done processes must have run at least once
+  // (In this bounded setting, weak and strong fairness are equivalent)
+  for (const [processId, proc] of Object.entries(processes)) {
+    if (!proc.done && !processesRun.has(processId)) {
+      return false // Process was active but never ran
+    }
+  }
+
+  return true
+}
+
+/**
+ * Extract process ID from an action label (e.g., "worker:increment[1]" → "worker")
+ */
+function extractProcessId(action: string | null): string | null {
+  if (!action) return null
+  const colonIndex = action.indexOf(':')
+  if (colonIndex === -1) return null
+  return action.substring(0, colonIndex)
+}
+
+/**
  * Check a model using BFS exploration
  */
 export function check<S>(
@@ -279,31 +360,45 @@ export function check<S>(
 ): CheckResult<S> {
   const maxDepth = options.maxDepth ?? 100
   const maxStates = options.maxStates ?? 10000
+  const fairness = options.fairness ?? 'none'
 
   const symmetry = model.symmetry ?? ((s: S) => s)
   const prune = model.prune ?? (() => true)
+  const livenessProps = model.liveness ?? []
 
   // Track visited states (using canonical form) and their traces
   const visited = new Set<string>()
 
-  // BFS queue: [state, trace to reach it]
-  const queue: Array<[S, TraceStep<S>[]]> = []
+  // BFS queue with liveness tracking
+  const queue: QueueEntry<S>[] = []
+
+  // Track liveness results: for each property, track the first inconclusive path found
+  const livenessResults: Record<string, LivenessResult<S>> = {}
+  for (const prop of livenessProps) {
+    livenessResults[prop.name] = {status: 'satisfied'}
+  }
 
   let maxDepthReached = 0
 
   // Initialize with starting states
   for (const state of model.init()) {
-    // Apply pruning
     if (!prune(state)) continue
 
-    // Apply symmetry reduction for visited tracking
     const canonical = symmetry(state)
     const key = stateKey(canonical)
 
     if (!visited.has(key)) {
       visited.add(key)
-      const trace: TraceStep<S>[] = [{action: null, state}]
-      queue.push([state, trace])
+
+      // Check initial liveness satisfaction
+      const livenessSatisfied = livenessProps.map((prop) => prop.check(state))
+
+      queue.push({
+        state,
+        trace: [{action: null, state}],
+        livenessSatisfied,
+        processesRun: new Set(),
+      })
     }
   }
 
@@ -312,51 +407,110 @@ export function check<S>(
   while (queue.length > 0 && statesExplored < maxStates) {
     const entry = queue.shift()
     if (!entry) break
-    const [state, trace] = entry
+
+    const {state, trace, livenessSatisfied, processesRun} = entry
     statesExplored++
     maxDepthReached = Math.max(maxDepthReached, trace.length)
 
-    // Check all invariants
+    // Check all invariants (on ALL paths, regardless of fairness)
     for (const inv of model.invariants) {
       if (!inv.check(state)) {
-        return {ok: false, violation: inv.name, trace, statesExplored}
+        return {
+          ok: false,
+          violation: inv.name,
+          trace,
+          statesExplored,
+          liveness: livenessProps.length > 0 ? livenessResults : undefined,
+        }
       }
     }
 
-    // Don't expand beyond max depth
-    if (trace.length >= maxDepth) continue
-
-    // Generate all transitions (handling oneOf non-determinism and guards)
+    // Generate all transitions
     const allTransitions = runAllNonDet(() => model.next(state))
 
-    // Flatten and deduplicate transitions
+    // Check if this is a terminal state (no transitions)
+    let hasTransitions = false
     const seenTransitions = new Set<string>()
+
     for (const result of allTransitions) {
       const transitions = Array.isArray(result) ? result : [result]
 
       for (const {action, state: nextState} of transitions) {
-        // Deduplicate identical transitions from oneOf exploration
         const transitionKey = stateKey(nextState)
         if (seenTransitions.has(transitionKey)) continue
         seenTransitions.add(transitionKey)
 
-        // Apply pruning
         if (!prune(nextState)) continue
 
-        // Apply symmetry reduction for visited tracking
+        hasTransitions = true
+
+        // Don't expand beyond max depth
+        if (trace.length >= maxDepth) continue
+
         const canonical = symmetry(nextState)
         const key = stateKey(canonical)
 
         if (!visited.has(key)) {
           visited.add(key)
-          const nextTrace: TraceStep<S>[] = [...trace, {action, state: nextState}]
-          queue.push([nextState, nextTrace])
+
+          // Update liveness satisfaction for this path
+          const nextLivenessSatisfied = livenessSatisfied.map(
+            (wasSatisfied, i) => wasSatisfied || livenessProps[i].check(nextState),
+          )
+
+          // Track which processes have run
+          const nextProcessesRun = new Set(processesRun)
+          const processId = extractProcessId(action)
+          if (processId) {
+            nextProcessesRun.add(processId)
+          }
+
+          queue.push({
+            state: nextState,
+            trace: [...trace, {action, state: nextState}],
+            livenessSatisfied: nextLivenessSatisfied,
+            processesRun: nextProcessesRun,
+          })
+        }
+      }
+    }
+
+    // At terminal states (no transitions or depth limit reached), check liveness
+    const isTerminal = !hasTransitions || trace.length >= maxDepth
+
+    if (isTerminal && livenessProps.length > 0) {
+      // Check if this path is fair (only matters for liveness)
+      const pathIsFair = isPathFair(state, processesRun, fairness)
+
+      // Only check liveness on fair paths (or all paths if fairness='none')
+      if (pathIsFair) {
+        for (let i = 0; i < livenessProps.length; i++) {
+          const prop = livenessProps[i]
+          const wasSatisfied = livenessSatisfied[i]
+
+          // If liveness was never satisfied on this path, record it
+          if (!wasSatisfied && livenessResults[prop.name].status === 'satisfied') {
+            livenessResults[prop.name] = {
+              status: 'inconclusive',
+              trace,
+              reason: hasTransitions
+                ? 'depth limit reached without property becoming true'
+                : 'path terminated without property becoming true',
+            }
+          }
         }
       }
     }
   }
 
-  return {ok: true, statesExplored, maxDepthReached}
+  // Return results
+  const hasLiveness = livenessProps.length > 0
+  return {
+    ok: true,
+    statesExplored,
+    maxDepthReached,
+    liveness: hasLiveness ? livenessResults : undefined,
+  }
 }
 
 /**
@@ -543,6 +697,25 @@ export function run<S>(
     console.log(`✓ All invariants hold!`)
     console.log(`  States explored: ${result.statesExplored}`)
     console.log(`  Max depth: ${result.maxDepthReached}`)
+
+    // Print liveness results if any
+    if (result.liveness) {
+      const livenessEntries = Object.entries(result.liveness)
+      const satisfied = livenessEntries.filter(([, r]) => r.status === 'satisfied')
+      const inconclusive = livenessEntries.filter(([, r]) => r.status === 'inconclusive')
+
+      if (satisfied.length > 0) {
+        console.log(`  Liveness satisfied: ${satisfied.map(([name]) => name).join(', ')}`)
+      }
+      if (inconclusive.length > 0) {
+        console.log(`  Liveness inconclusive:`)
+        for (const [propName, r] of inconclusive) {
+          if (r.status === 'inconclusive') {
+            console.log(`    - ${propName}: ${r.reason}`)
+          }
+        }
+      }
+    }
   } else {
     console.log(`✗ Violation: ${result.violation}`)
     console.log()
@@ -809,6 +982,15 @@ export interface ProcessInvariant<S, P extends Record<string, ProcessEntityDef<S
 }
 
 /**
+ * Liveness property definition for process models
+ */
+// biome-ignore lint/suspicious/noExplicitAny: ProcessEntityDef uses varying local types
+export interface ProcessLiveness<S, P extends Record<string, ProcessEntityDef<S, any>>> {
+  name: string
+  check: (ctx: ModelContext<S, P>) => boolean
+}
+
+/**
  * Create a model from entity-style process instances.
  * Each assignment in an action is a yield point where other processes can interleave.
  *
@@ -841,6 +1023,7 @@ export function processEntityModel<S extends object, P extends Record<string, Pr
   init: S
   processes: P
   invariants: ProcessInvariant<S, P>[]
+  liveness?: ProcessLiveness<S, P>[]
   prune?: (ctx: ModelContext<S, P>) => boolean
   symmetry?: (ctx: ModelContext<S, P>) => ModelContext<S, P>
 }): Model<InternalState<S, P>> {
@@ -1003,6 +1186,12 @@ export function processEntityModel<S extends object, P extends Record<string, Pr
     invariants: config.invariants.map((inv) => ({
       name: inv.name,
       check: (state: FullState) => inv.check(toContext(state)),
+    })),
+
+    // Wrap liveness to use context
+    liveness: config.liveness?.map((prop) => ({
+      name: prop.name,
+      check: (state: FullState) => prop.check(toContext(state)),
     })),
 
     // Wrap prune to use context
