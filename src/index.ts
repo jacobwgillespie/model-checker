@@ -204,6 +204,7 @@ export function batch(fn: () => void): void {
   } finally {
     batchDepth--
     if (batchDepth === 0 && batchWouldYield) {
+      // biome-ignore lint/correctness/noUnsafeFinally: we're throwing an error that will be caught by the caller
       throw new YieldPoint()
     }
   }
@@ -356,6 +357,120 @@ export function check<S>(
   }
 
   return {ok: true, statesExplored, maxDepthReached}
+}
+
+/**
+ * A node in the explored state graph
+ */
+export interface ExploredNode<S> {
+  /** The state */
+  state: S
+  /** Depth from initial state */
+  depth: number
+  /** Actions that led to this state */
+  path: string[]
+  /** Outgoing transitions from this state */
+  transitions: Array<{action: string; targetKey: string}>
+}
+
+/**
+ * Result of state space exploration
+ */
+export interface ExploreResult<S> {
+  /** All explored states, keyed by their string representation */
+  states: Map<string, ExploredNode<S>>
+  /** Total number of states explored */
+  statesExplored: number
+  /** Maximum depth reached */
+  maxDepthReached: number
+}
+
+/**
+ * Explore the state space and return all reachable states.
+ * Useful for debugging and visualization.
+ */
+export function explore<S>(
+  model: Model<S>,
+  options: CheckOptions = {},
+  stateKey: (state: S) => string = JSON.stringify,
+): ExploreResult<S> {
+  const maxDepth = options.maxDepth ?? 100
+  const maxStates = options.maxStates ?? 10000
+
+  const symmetry = model.symmetry ?? ((s: S) => s)
+  const prune = model.prune ?? (() => true)
+
+  // Track all states with their metadata
+  const states = new Map<string, ExploredNode<S>>()
+
+  // BFS queue
+  const queue: Array<{state: S; depth: number; path: string[]; key: string}> = []
+
+  let maxDepthReached = 0
+
+  // Initialize with starting states
+  for (const state of model.init()) {
+    if (!prune(state)) continue
+
+    const canonical = symmetry(state)
+    const key = stateKey(canonical)
+
+    if (!states.has(key)) {
+      const node: ExploredNode<S> = {
+        state,
+        depth: 0,
+        path: [],
+        transitions: [],
+      }
+      states.set(key, node)
+      queue.push({state, depth: 0, path: [], key})
+    }
+  }
+
+  while (queue.length > 0 && states.size < maxStates) {
+    // biome-ignore lint/style/noNonNullAssertion: we check that queue.length > 0
+    const current = queue.shift()!
+    // biome-ignore lint/style/noNonNullAssertion: we get the current node from the states map
+    const currentNode = states.get(current.key)!
+    maxDepthReached = Math.max(maxDepthReached, current.depth)
+
+    if (current.depth >= maxDepth) continue
+
+    // Generate all transitions
+    const allTransitions = runAllNonDet(() => model.next(current.state))
+
+    const seenTransitions = new Set<string>()
+    for (const result of allTransitions) {
+      const transitions = Array.isArray(result) ? result : [result]
+
+      for (const {action, state: nextState} of transitions) {
+        const transitionKey = stateKey(nextState)
+        if (seenTransitions.has(transitionKey)) continue
+        seenTransitions.add(transitionKey)
+
+        if (!prune(nextState)) continue
+
+        const canonical = symmetry(nextState)
+        const key = stateKey(canonical)
+
+        // Record the transition
+        currentNode.transitions.push({action, targetKey: key})
+
+        if (!states.has(key)) {
+          const node: ExploredNode<S> = {
+            state: nextState,
+            depth: current.depth + 1,
+            path: [...current.path, action],
+            transitions: [],
+          }
+          states.set(key, node)
+          queue.push({state: nextState, depth: current.depth + 1, path: [...current.path, action], key})
+        }
+      }
+    }
+  }
+
+  return {states, statesExplored: states.size, maxDepthReached}
 }
 
 /**
@@ -784,6 +899,96 @@ export function processEntityModel<S extends object, P extends Record<string, Pr
     }
   }
 
+  /**
+   * Execute one step of an action for a process.
+   * Returns a transition if successful, or throws GuardFailed if the action can't run.
+   * Handles auto-chaining when action completes by recursively trying next actions.
+   *
+   * @param state - Current full state
+   * @param processId - ID of the process to execute
+   * @param actionName - Name of the action to execute
+   * @param actionLabel - Label prefix for the transition (for chained actions)
+   * @param procState - Current process state
+   * @param proc - Process definition
+   * @param isNewAction - Whether this is starting a new action (vs continuing)
+   */
+  function executeStep(
+    state: FullState,
+    processId: string,
+    actionName: string,
+    actionLabel: string,
+    procState: ProcessInstanceState<unknown>,
+    proc: ProcessEntityDef<S, Record<string, unknown>>,
+    isNewAction: boolean,
+  ): Transition<FullState> {
+    const initialLocal = isNewAction
+      ? (procState.local as Record<string, unknown>)
+      : (procState.initialLocal as Record<string, unknown>)
+
+    const actionFn = proc.actions[actionName]
+
+    // Run action with yield point tracking
+    // Note: any oneOf() calls inside the action will be handled by the outer
+    // runAllNonDet in check()/explore() - we don't wrap here to avoid nesting
+    const {nextState, nextLocal, yielded, terminated, newOpLog} = runWithYieldPoints(
+      state.__shared,
+      procState.opLog as OpLogEntry[],
+      initialLocal,
+      actionFn,
+      procState.pc,
+    )
+
+    // Build next full state
+    const nextFullState: FullState = {
+      __shared: nextState,
+      __processes: structuredClone(state.__processes),
+    }
+
+    const nextProcState = (nextFullState.__processes as Record<string, ProcessInstanceState<unknown>>)[processId]
+    nextProcState.local = nextLocal
+
+    if (terminated) {
+      // Process explicitly called done() - mark as terminated
+      nextProcState.action = null
+      nextProcState.pc = 0
+      nextProcState.opLog = []
+      nextProcState.initialLocal = nextLocal
+      nextProcState.done = true
+      return {action: `${actionLabel}[done]`, state: nextFullState}
+    } else if (yielded) {
+      // Yielded - save state for continuation
+      nextProcState.action = actionName
+      nextProcState.pc++
+      nextProcState.opLog = newOpLog
+      nextProcState.initialLocal = structuredClone(initialLocal)
+      return {action: `${actionLabel}[${nextProcState.pc}]`, state: nextFullState}
+    } else {
+      // Action completed - AUTO-CHAIN to next action!
+      // Reset process state for next action
+      nextProcState.action = null
+      nextProcState.pc = 0
+      nextProcState.opLog = []
+      nextProcState.initialLocal = nextLocal
+
+      // Try to chain to each possible next action of this process
+      // Use oneOf to branch - the outer runAllNonDet will explore all possibilities
+      const nextActionNames = Object.keys(proc.actions)
+      const nextActionName = oneOf(nextActionNames)
+
+      // Recursively execute the next action
+      // If all actions fail guards, GuardFailed will propagate up
+      return executeStep(
+        nextFullState,
+        processId,
+        nextActionName,
+        `${actionLabel} → ${processId}:${nextActionName}`,
+        nextProcState,
+        proc,
+        true, // This is starting a new action
+      )
+    }
+  }
+
   return {
     init: () => {
       const __processes = {} as FullState['__processes']
@@ -802,76 +1007,45 @@ export function processEntityModel<S extends object, P extends Record<string, Pr
     },
 
     next: (state) => {
-      // Pick a non-done process
-      const activeIds = Object.keys(state.__processes).filter(
+      // Check if all processes are done (successful termination, not deadlock)
+      const activeProcessIds = Object.keys(state.__processes).filter(
         (id) => !(state.__processes as Record<string, ProcessInstanceState<unknown>>)[id].done,
       )
-      if (activeIds.length === 0) {
-        throw new GuardFailed() // No more active processes
+
+      if (activeProcessIds.length === 0) {
+        // All processes are done - this is valid termination
+        // Return no transitions (the state is terminal)
+        throw new GuardFailed()
       }
 
-      const processId = oneOf(activeIds)
-      const proc = config.processes[processId]
+      // Pick a process to execute using oneOf (the outer runAllNonDet explores all)
+      const processId = oneOf(activeProcessIds)
       const procState = (state.__processes as Record<string, ProcessInstanceState<unknown>>)[processId]
+      const proc = config.processes[processId] as ProcessEntityDef<S, Record<string, unknown>>
 
-      // If not in an action, pick one (each action is a branch in the state tree)
-      let actionName: string
-      let initialLocal: Record<string, unknown>
-      if (procState.action === null) {
-        // Starting a new action - capture current local state as initial
-        actionName = oneOf(Object.keys(proc.actions))
-        initialLocal = procState.local as Record<string, unknown>
+      if (procState.action !== null) {
+        // Process is mid-action - continue it
+        return executeStep(
+          state,
+          processId,
+          procState.action,
+          `${processId}:${procState.action}`,
+          procState,
+          proc,
+          false, // Continuing existing action
+        )
       } else {
-        // Continue the in-progress action - use the saved initial local state
-        actionName = procState.action
-        initialLocal = procState.initialLocal as Record<string, unknown>
-      }
-
-      const actionFn = proc.actions[actionName]
-
-      // Run action with yield point tracking and operation log for replay
-      // Pass initialLocal so replay starts from the same local state as the action started with
-      const {nextState, nextLocal, yielded, terminated, newOpLog} = runWithYieldPoints(
-        state.__shared,
-        procState.opLog as OpLogEntry[],
-        initialLocal,
-        actionFn,
-        procState.pc,
-      )
-
-      // Build next full state
-      const nextFullState: FullState = {
-        __shared: nextState,
-        __processes: structuredClone(state.__processes),
-      }
-
-      const nextProcState = (nextFullState.__processes as Record<string, ProcessInstanceState<unknown>>)[processId]
-      nextProcState.local = nextLocal
-
-      if (terminated) {
-        // Process explicitly called done() - mark as terminated
-        nextProcState.action = null
-        nextProcState.pc = 0
-        nextProcState.opLog = []
-        nextProcState.initialLocal = nextLocal // Reset for potential future use
-        nextProcState.done = true
-        return {action: `${processId}:${actionName}[done]`, state: nextFullState}
-      } else if (yielded) {
-        // Yielded - save operation log for replay and continue this action next time
-        nextProcState.action = actionName
-        nextProcState.pc++
-        nextProcState.opLog = newOpLog
-        // Keep initialLocal unchanged - it's the state at action START, not at yield
-        nextProcState.initialLocal = structuredClone(initialLocal)
-        return {action: `${processId}:${actionName}[${nextProcState.pc}]`, state: nextFullState}
-      } else {
-        // Action completed (but process not terminated) - reset for next action
-        nextProcState.action = null
-        nextProcState.pc = 0
-        nextProcState.opLog = []
-        nextProcState.initialLocal = nextLocal // Next action starts with current local state
-        // Process stays alive - can execute more actions!
-        return {action: `${processId}:${actionName}`, state: nextFullState}
+        // Process is idle - pick an action using oneOf
+        const actionName = oneOf(Object.keys(proc.actions))
+        return executeStep(
+          state,
+          processId,
+          actionName,
+          `${processId}:${actionName}`,
+          procState,
+          proc,
+          true, // Starting new action
+        )
       }
     },
 
