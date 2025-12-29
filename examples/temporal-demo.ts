@@ -1,16 +1,4 @@
-import {
-  always,
-  and,
-  atom,
-  checkTemporalProperties,
-  done,
-  eventually,
-  getName,
-  implies,
-  not,
-  process,
-  processEntityModel,
-} from '../src'
+import {always, and, atom, check, done, eventually, getName, implies, not, process, processEntityModel} from '../src'
 
 // =============================================================================
 // Temporal Logic (LTL) Demo
@@ -68,7 +56,7 @@ const alwaysNonNegative = always(
 console.log(`Property: ${getName(alwaysNonNegative)}`)
 console.log()
 
-const results1 = checkTemporalProperties(model1, [alwaysNonNegative], {maxStates: 100})
+const results1 = check(model1, {properties: [alwaysNonNegative], maxStates: 100})
 for (const r of results1) {
   console.log(`  Result: ${r.status}`)
 }
@@ -93,7 +81,7 @@ const eventuallyFive = eventually(
 console.log(`Property: ${getName(eventuallyFive)}`)
 console.log()
 
-const results2 = checkTemporalProperties(model1, [eventuallyFive], {maxStates: 100})
+const results2 = check(model1, {properties: [eventuallyFive], maxStates: 100})
 for (const r of results2) {
   console.log(`  Result: ${r.status}`)
 }
@@ -153,7 +141,7 @@ const mutualExclusion = always(
 console.log(`Property: ${getName(mutualExclusion)}`)
 console.log()
 
-const results3 = checkTemporalProperties(mutexModel, [mutualExclusion], {maxStates: 100})
+const results3 = check(mutexModel, {properties: [mutualExclusion], maxStates: 100})
 for (const r of results3) {
   console.log(`  Result: ${r.status}`)
   if (r.status === 'violated') {
@@ -210,7 +198,7 @@ const requestResponse = always(
 console.log(`Property: ${getName(requestResponse)}`)
 console.log()
 
-const results4 = checkTemporalProperties(requestModel, [requestResponse], {maxStates: 200})
+const results4 = check(requestModel, {properties: [requestResponse], maxStates: 200})
 for (const r of results4) {
   console.log(`  Result: ${r.status}`)
 }

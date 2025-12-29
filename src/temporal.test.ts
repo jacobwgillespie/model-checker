@@ -3,7 +3,7 @@ import {
   always,
   and,
   atom,
-  checkTemporalProperties,
+  check,
   done,
   eventually,
   implies,
@@ -14,6 +14,7 @@ import {
   process,
   processEntityModel,
   release,
+  type TemporalProp,
   until,
   weakUntil,
 } from './index'
@@ -85,6 +86,14 @@ function createToggleModel(initialOn: boolean): Model<{on: boolean}> {
  */
 function getShared<T>(state: unknown): T {
   return (state as {__shared: T}).__shared
+}
+
+function checkTemporalProperties<S>(
+  model: Model<S>,
+  properties: TemporalProp<S>[],
+  options: {maxStates?: number; stateKey?: (state: S) => string} = {},
+) {
+  return check(model, {properties, maxStates: options.maxStates, stateKey: options.stateKey})
 }
 
 // =============================================================================
@@ -1220,5 +1229,51 @@ describe('complex multi-operator combinations', () => {
     const results = checkTemporalProperties(model, [prop], {maxStates: 100})
     // Full Büchi automaton checking supports this nesting
     expect(results[0].status).toBe('satisfied')
+  })
+})
+
+describe('fairness integration (process scheduler)', () => {
+  test('request-response: violated without fairness, satisfied with weak fairness', () => {
+    interface RequestState {
+      requested: boolean
+      responded: boolean
+    }
+
+    const client = process<RequestState>()({
+      actions: {
+        request: (s) => {
+          s.requested = true
+        },
+      },
+    })
+
+    const server = process<RequestState>()({
+      actions: {
+        respond: (s) => {
+          if (s.requested && !s.responded) {
+            s.responded = true
+          }
+        },
+      },
+    })
+
+    const model = processEntityModel({
+      init: {requested: false, responded: false},
+      processes: {client, server},
+      invariants: [],
+    })
+
+    const requestResponse = always(
+      implies(
+        atom('requested', (s) => getShared<RequestState>(s).requested),
+        eventually(atom('responded', (s) => getShared<RequestState>(s).responded)),
+      ),
+    )
+
+    const noFair = check(model, {properties: [requestResponse], maxStates: 2000, fairness: 'none'})
+    expect(noFair[0].status).toBe('violated')
+
+    const weakFair = check(model, {properties: [requestResponse], maxStates: 2000, fairness: 'weak'})
+    expect(weakFair[0].status).toBe('satisfied')
   })
 })

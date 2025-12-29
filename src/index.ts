@@ -1,3 +1,14 @@
+import {
+  always,
+  atom,
+  checkTemporal,
+  eventually,
+  type FairnessConstraint,
+  liftTemporalProp,
+  type TemporalCheckResult,
+  type TemporalProp,
+} from './temporal'
+
 /**
  * A transition from one state to another, with an action label
  */
@@ -57,50 +68,57 @@ export interface TraceStep<S> {
 }
 
 /**
- * Result of a liveness property check
+ * Internal "step state" used for action-aware temporal checking.
+ * - `action` is the transition label that led to this state (null for initials/stuttering).
  */
-export type LivenessResult<S> = {status: 'satisfied'} | {status: 'inconclusive'; trace: TraceStep<S>[]; reason: string}
+export interface StepState<S> {
+  state: S
+  action: string | null
+}
 
 /**
- * Result of model checking
+ * Result of property checking.
  */
-export type CheckResult<S> =
-  | {
-      ok: true
-      statesExplored: number
-      maxDepthReached: number
-      liveness?: Record<string, LivenessResult<S>>
-    }
-  | {
-      ok: false
-      violation: string
-      trace: TraceStep<S>[]
-      statesExplored: number
-      liveness?: Record<string, LivenessResult<S>>
-    }
+export type PropertyResult<S> =
+  | {status: 'satisfied'; name: string}
+  | {status: 'violated'; name: string; path: TraceStep<S>[]; cycle: TraceStep<S>[]}
+  | {status: 'inconclusive'; name: string; reason: string}
 
 /**
- * Fairness mode for liveness checking
+ * Fairness mode for LTL model checking
  * - 'none': No fairness constraints (default)
- * - 'weak': All continuously enabled processes must eventually run
- * - 'strong': All repeatedly enabled processes must eventually run
+ * - 'weak': Scheduler fairness for process models (excludes starvation cycles)
+ * - 'strong': Same as weak for now (enabledness isn't modeled precisely yet)
  */
 export type FairnessMode = 'none' | 'weak' | 'strong'
+
+export interface FairnessSpec<S> {
+  constraints: Array<FairnessConstraint<StepState<S>>>
+}
+
+export type FairnessOption<S> = FairnessMode | FairnessSpec<S>
+
+export type SymmetryMode = 'none' | 'expert'
 
 /**
  * Options for the checker
  */
-export interface CheckOptions {
-  /** Maximum depth to explore (default: 100) */
-  maxDepth?: number
-  /** Maximum states to explore (default: 10000) */
+export interface CheckOptions<S> {
+  /** Maximum product states to explore (default: 10000) */
   maxStates?: number
+  /** Key function for states (default: JSON.stringify) */
+  stateKey?: (state: S) => string
+  /** Fairness constraints/mode (default: 'none') */
+  fairness?: FairnessOption<S>
+  /** Additional state-only LTL properties */
+  properties?: TemporalProp<S>[]
+  /** Additional action-aware LTL properties (over StepState) */
+  stepProperties?: TemporalProp<StepState<S>>[]
   /**
-   * Fairness mode for liveness checking.
-   * Only affects liveness properties, not invariants.
-   * Default: 'none'
+   * Symmetry reduction can be unsound for arbitrary LTL unless it's proven compatible.
+   * Default: 'expert' (use model.symmetry if provided).
    */
-  fairness?: FairnessMode
+  symmetryMode?: SymmetryMode
 }
 
 // =============================================================================
@@ -300,44 +318,16 @@ function runAllNonDet<T>(fn: () => T): T[] {
 }
 
 // =============================================================================
-// Model checker
+// Shared transition enumeration + LTL model checking
 // =============================================================================
 
-/**
- * Entry in the BFS queue, tracking liveness satisfaction per path
- */
-interface QueueEntry<S> {
+interface CanonicalState<S> {
   state: S
-  trace: TraceStep<S>[]
-  /** For each liveness property, whether it was ever satisfied on this path */
-  livenessSatisfied: boolean[]
-  /** For process-based models: which processes have run on this path */
-  processesRun: Set<string>
+  key: string
 }
 
-/**
- * Check if a path is fair according to the fairness mode.
- * For process-based models, checks if all active processes have run.
- */
-function isPathFair<S>(state: S, processesRun: Set<string>, fairness: FairnessMode): boolean {
-  if (fairness === 'none') return true
-
-  // Check if this is a process-based model (has __processes)
-  if (typeof state !== 'object' || state === null) return true
-  const stateObj = state as Record<string, unknown>
-  if (!('__processes' in stateObj)) return true
-
-  const processes = stateObj.__processes as Record<string, {done: boolean}>
-
-  // For weak and strong fairness: all non-done processes must have run at least once
-  // (In this bounded setting, weak and strong fairness are equivalent)
-  for (const [processId, proc] of Object.entries(processes)) {
-    if (!proc.done && !processesRun.has(processId)) {
-      return false // Process was active but never ran
-    }
-  }
-
-  return true
+interface EnumeratedTransition<S> extends Transition<S> {
+  key: string
 }
 
 /**
@@ -351,166 +341,180 @@ function extractProcessId(action: string | null): string | null {
 }
 
 /**
- * Check a model using BFS exploration
+ * Apply symmetry/prune and compute a stable key for a state.
  */
-export function check<S>(
+function normalizeState<S>(
+  state: S,
+  prune: (state: S) => boolean,
+  symmetry: (state: S) => S,
+  stateKey: (state: S) => string,
+): CanonicalState<S> | null {
+  if (!prune(state)) return null
+  const canonical = symmetry(state)
+  return {state: canonical, key: stateKey(canonical)}
+}
+
+function enumerateTransitionsFrom<S>(
   model: Model<S>,
-  options: CheckOptions = {},
-  stateKey: (state: S) => string = JSON.stringify,
-): CheckResult<S> {
-  const maxDepth = options.maxDepth ?? 100
+  state: S,
+  prune: (state: S) => boolean,
+  symmetry: (state: S) => S,
+  stateKey: (state: S) => string,
+): EnumeratedTransition<S>[] {
+  const results = runAllNonDet(() => model.next(state))
+  const seen = new Set<string>()
+  const out: EnumeratedTransition<S>[] = []
+
+  for (const result of results) {
+    const transitions = Array.isArray(result) ? result : [result]
+    for (const {action, state: nextState} of transitions) {
+      const normalized = normalizeState(nextState, prune, symmetry, stateKey)
+      if (!normalized) continue
+
+      // IMPORTANT: dedupe transitions by (action, canonicalTargetKey) so action-based properties remain sound.
+      const transitionKey = `${action}\u0000${normalized.key}`
+      if (seen.has(transitionKey)) continue
+      seen.add(transitionKey)
+
+      out.push({action, state: normalized.state, key: normalized.key})
+    }
+  }
+
+  return out
+}
+
+function isProcessDoneState(state: unknown, processId: string): boolean {
+  if (typeof state !== 'object' || state === null) return false
+  const obj = state as Record<string, unknown>
+  if (!('__processes' in obj)) return false
+  const procs = obj.__processes
+  if (typeof procs !== 'object' || procs === null) return false
+  const proc = (procs as Record<string, unknown>)[processId]
+  if (typeof proc !== 'object' || proc === null) return false
+  return (proc as Record<string, unknown>).done === true
+}
+
+function inferProcessIdsFromStates<S>(states: S[]): string[] | null {
+  for (const s of states) {
+    if (typeof s !== 'object' || s === null) continue
+    const obj = s as Record<string, unknown>
+    if (!('__processes' in obj)) continue
+    const procs = obj.__processes
+    if (typeof procs !== 'object' || procs === null) continue
+    return Object.keys(procs as Record<string, unknown>)
+  }
+  return null
+}
+
+function buildSchedulerFairnessConstraints<S>(
+  mode: FairnessMode,
+  initialStates: S[],
+): Array<FairnessConstraint<StepState<S>>> {
+  if (mode === 'none') return []
+  const processIds = inferProcessIdsFromStates(initialStates)
+  if (!processIds) return []
+
+  return processIds.map((processId) => ({
+    name: `scheduler:${processId}`,
+    holds: (step) => isProcessDoneState(step.state, processId) || extractProcessId(step.action) === processId,
+  }))
+}
+
+function toTraceSteps<S>(steps: StepState<S>[]): TraceStep<S>[] {
+  return steps.map((s) => ({action: s.action, state: s.state}))
+}
+
+function convertTemporalResult<S>(result: TemporalCheckResult<StepState<S>>): PropertyResult<S> {
+  switch (result.status) {
+    case 'satisfied':
+      return {status: 'satisfied', name: result.name}
+    case 'inconclusive':
+      return {status: 'inconclusive', name: result.name, reason: result.reason}
+    case 'violated':
+      return {
+        status: 'violated',
+        name: result.name,
+        path: toTraceSteps(result.pathToCycle),
+        cycle: toTraceSteps(result.cycle),
+      }
+  }
+}
+
+/**
+ * Check invariants, liveness, and additional temporal properties using
+ * Büchi automaton emptiness checking on the product of the model and ¬φ.
+ *
+ * Invariants and liveness are treated as syntactic sugar:
+ * - invariant(name, p) => □p
+ * - liveness(name, p)  => ◇p
+ */
+export function check<S>(model: Model<S>, options: CheckOptions<S> = {}): PropertyResult<S>[] {
   const maxStates = options.maxStates ?? 10000
-  const fairness = options.fairness ?? 'none'
+  const stateKey = options.stateKey ?? ((s: S) => JSON.stringify(s))
+  const symmetryMode = options.symmetryMode ?? 'expert'
 
-  const symmetry = model.symmetry ?? ((s: S) => s)
   const prune = model.prune ?? (() => true)
-  const livenessProps = model.liveness ?? []
+  const symmetry = symmetryMode === 'expert' ? (model.symmetry ?? ((s: S) => s)) : (s: S) => s
 
-  // Track visited states (using canonical form) and their traces
-  const visited = new Set<string>()
-
-  // BFS queue with liveness tracking
-  const queue: QueueEntry<S>[] = []
-
-  // Track liveness results: for each property, track the first inconclusive path found
-  const livenessResults: Record<string, LivenessResult<S>> = {}
-  for (const prop of livenessProps) {
-    livenessResults[prop.name] = {status: 'satisfied'}
+  // Canonicalized initial states
+  const initialStates: S[] = []
+  const seenInit = new Set<string>()
+  for (const s of model.init()) {
+    const normalized = normalizeState(s, prune, symmetry, stateKey)
+    if (!normalized) continue
+    if (seenInit.has(normalized.key)) continue
+    seenInit.add(normalized.key)
+    initialStates.push(normalized.state)
   }
 
-  let maxDepthReached = 0
+  const initialSteps: StepState<S>[] = initialStates.map((state) => ({state, action: null}))
+  const stepKey = (step: StepState<S>) => `${stateKey(step.state)}\u0000${step.action ?? ''}`
 
-  // Initialize with starting states
-  for (const state of model.init()) {
-    if (!prune(state)) continue
-
-    const canonical = symmetry(state)
-    const key = stateKey(canonical)
-
-    if (!visited.has(key)) {
-      visited.add(key)
-
-      // Check initial liveness satisfaction
-      const livenessSatisfied = livenessProps.map((prop) => prop.check(state))
-
-      queue.push({
-        state,
-        trace: [{action: null, state}],
-        livenessSatisfied,
-        processesRun: new Set(),
-      })
-    }
+  const getSuccessors = (step: StepState<S>): StepState<S>[] => {
+    const transitions = enumerateTransitionsFrom(model, step.state, prune, symmetry, stateKey)
+    return transitions.map((t) => ({state: t.state, action: t.action}))
   }
 
-  let statesExplored = 0
+  // Fairness
+  const fairnessOpt = options.fairness ?? 'none'
+  const fairnessConstraints: Array<FairnessConstraint<StepState<S>>> =
+    typeof fairnessOpt === 'string'
+      ? buildSchedulerFairnessConstraints(fairnessOpt, initialStates)
+      : fairnessOpt.constraints
 
-  while (queue.length > 0 && statesExplored < maxStates) {
-    const entry = queue.shift()
-    if (!entry) break
+  // Compile properties (state-only -> step-state)
+  const stepProps: TemporalProp<StepState<S>>[] = []
+  const project = (step: StepState<S>) => step.state
 
-    const {state, trace, livenessSatisfied, processesRun} = entry
-    statesExplored++
-    maxDepthReached = Math.max(maxDepthReached, trace.length)
-
-    // Check all invariants (on ALL paths, regardless of fairness)
-    for (const inv of model.invariants) {
-      if (!inv.check(state)) {
-        return {
-          ok: false,
-          violation: inv.name,
-          trace,
-          statesExplored,
-          liveness: livenessProps.length > 0 ? livenessResults : undefined,
-        }
-      }
-    }
-
-    // Generate all transitions
-    const allTransitions = runAllNonDet(() => model.next(state))
-
-    // Check if this is a terminal state (no transitions)
-    let hasTransitions = false
-    const seenTransitions = new Set<string>()
-
-    for (const result of allTransitions) {
-      const transitions = Array.isArray(result) ? result : [result]
-
-      for (const {action, state: nextState} of transitions) {
-        const transitionKey = stateKey(nextState)
-        if (seenTransitions.has(transitionKey)) continue
-        seenTransitions.add(transitionKey)
-
-        if (!prune(nextState)) continue
-
-        hasTransitions = true
-
-        // Don't expand beyond max depth
-        if (trace.length >= maxDepth) continue
-
-        const canonical = symmetry(nextState)
-        const key = stateKey(canonical)
-
-        if (!visited.has(key)) {
-          visited.add(key)
-
-          // Update liveness satisfaction for this path
-          const nextLivenessSatisfied = livenessSatisfied.map(
-            (wasSatisfied, i) => wasSatisfied || livenessProps[i].check(nextState),
-          )
-
-          // Track which processes have run
-          const nextProcessesRun = new Set(processesRun)
-          const processId = extractProcessId(action)
-          if (processId) {
-            nextProcessesRun.add(processId)
-          }
-
-          queue.push({
-            state: nextState,
-            trace: [...trace, {action, state: nextState}],
-            livenessSatisfied: nextLivenessSatisfied,
-            processesRun: nextProcessesRun,
-          })
-        }
-      }
-    }
-
-    // At terminal states (no transitions or depth limit reached), check liveness
-    const isTerminal = !hasTransitions || trace.length >= maxDepth
-
-    if (isTerminal && livenessProps.length > 0) {
-      // Check if this path is fair (only matters for liveness)
-      const pathIsFair = isPathFair(state, processesRun, fairness)
-
-      // Only check liveness on fair paths (or all paths if fairness='none')
-      if (pathIsFair) {
-        for (let i = 0; i < livenessProps.length; i++) {
-          const prop = livenessProps[i]
-          const wasSatisfied = livenessSatisfied[i]
-
-          // If liveness was never satisfied on this path, record it
-          if (!wasSatisfied && livenessResults[prop.name].status === 'satisfied') {
-            livenessResults[prop.name] = {
-              status: 'inconclusive',
-              trace,
-              reason: hasTransitions
-                ? 'depth limit reached without property becoming true'
-                : 'path terminated without property becoming true',
-            }
-          }
-        }
-      }
-    }
+  for (const inv of model.invariants) {
+    const p = always(atom(inv.name, inv.check))
+    stepProps.push(liftTemporalProp(p, project))
   }
 
-  // Return results
-  const hasLiveness = livenessProps.length > 0
-  return {
-    ok: true,
-    statesExplored,
-    maxDepthReached,
-    liveness: hasLiveness ? livenessResults : undefined,
+  for (const liv of model.liveness ?? []) {
+    const p = eventually(atom(liv.name, liv.check))
+    stepProps.push(liftTemporalProp(p, project))
   }
+
+  for (const p of options.properties ?? []) {
+    stepProps.push(liftTemporalProp(p, project))
+  }
+
+  for (const p of options.stepProperties ?? []) {
+    stepProps.push(p)
+  }
+
+  // Run checks
+  const results: PropertyResult<S>[] = []
+  for (const prop of stepProps) {
+    const r = checkTemporal(prop, () => initialSteps, getSuccessors, stepKey, maxStates, {
+      fairness: fairnessConstraints,
+      stutter: (step) => ({state: step.state, action: null}),
+    })
+    results.push(convertTemporalResult(r))
+  }
+
+  return results
 }
 
 /**
@@ -539,19 +543,28 @@ export interface ExploreResult<S> {
   maxDepthReached: number
 }
 
+export interface ExploreOptions<S> {
+  /** Maximum depth to explore (default: 100) */
+  maxDepth?: number
+  /** Maximum states to explore (default: 10000) */
+  maxStates?: number
+  /** Key function for states (default: JSON.stringify) */
+  stateKey?: (state: S) => string
+  /** Symmetry reduction mode (default: 'expert') */
+  symmetryMode?: SymmetryMode
+}
+
 /**
  * Explore the state space and return all reachable states.
  * Useful for debugging and visualization.
  */
-export function explore<S>(
-  model: Model<S>,
-  options: CheckOptions = {},
-  stateKey: (state: S) => string = JSON.stringify,
-): ExploreResult<S> {
+export function explore<S>(model: Model<S>, options: ExploreOptions<S> = {}): ExploreResult<S> {
   const maxDepth = options.maxDepth ?? 100
   const maxStates = options.maxStates ?? 10000
+  const stateKey = options.stateKey ?? ((s: S) => JSON.stringify(s))
+  const symmetryMode = options.symmetryMode ?? 'expert'
 
-  const symmetry = model.symmetry ?? ((s: S) => s)
+  const symmetry = symmetryMode === 'expert' ? (model.symmetry ?? ((s: S) => s)) : (s: S) => s
   const prune = model.prune ?? (() => true)
 
   // Track all states with their metadata
@@ -564,20 +577,19 @@ export function explore<S>(
 
   // Initialize with starting states
   for (const state of model.init()) {
-    if (!prune(state)) continue
-
-    const canonical = symmetry(state)
-    const key = stateKey(canonical)
+    const normalized = normalizeState(state, prune, symmetry, stateKey)
+    if (!normalized) continue
+    const {state: canonical, key} = normalized
 
     if (!states.has(key)) {
       const node: ExploredNode<S> = {
-        state,
+        state: canonical,
         depth: 0,
         path: [],
         transitions: [],
       }
       states.set(key, node)
-      queue.push({state, depth: 0, path: [], key})
+      queue.push({state: canonical, depth: 0, path: [], key})
     }
   }
 
@@ -591,35 +603,22 @@ export function explore<S>(
     if (current.depth >= maxDepth) continue
 
     // Generate all transitions
-    const allTransitions = runAllNonDet(() => model.next(current.state))
+    const transitions = enumerateTransitionsFrom(model, current.state, prune, symmetry, stateKey)
 
-    const seenTransitions = new Set<string>()
-    for (const result of allTransitions) {
-      const transitions = Array.isArray(result) ? result : [result]
+    for (const {action, state: nextState, key} of transitions) {
+      // Record the transition
+      currentNode.transitions.push({action, targetKey: key})
 
-      for (const {action, state: nextState} of transitions) {
-        const transitionKey = stateKey(nextState)
-        if (seenTransitions.has(transitionKey)) continue
-        seenTransitions.add(transitionKey)
-
-        if (!prune(nextState)) continue
-
-        const canonical = symmetry(nextState)
-        const key = stateKey(canonical)
-
-        // Record the transition
-        currentNode.transitions.push({action, targetKey: key})
-
-        if (!states.has(key)) {
-          const node: ExploredNode<S> = {
-            state: nextState,
-            depth: current.depth + 1,
-            path: [...current.path, action],
-            transitions: [],
-          }
-          states.set(key, node)
-          queue.push({state: nextState, depth: current.depth + 1, path: [...current.path, action], key})
+      if (!states.has(key)) {
+        const nextPath = [...current.path, action]
+        const node: ExploredNode<S> = {
+          state: nextState,
+          depth: current.depth + 1,
+          path: nextPath,
+          transitions: [],
         }
+        states.set(key, node)
+        queue.push({state: nextState, depth: current.depth + 1, path: nextPath, key})
       }
     }
   }
@@ -681,50 +680,46 @@ function indent(depth: number, message: string): string {
 export function run<S>(
   name: string,
   model: Model<S>,
-  options: CheckOptions & {
+  options: CheckOptions<S> & {
     formatState?: (state: S) => string
-    stateKey?: (state: S) => string
   } = {},
-): CheckResult<S> {
-  const {formatState, stateKey, ...checkOptions} = options
+): PropertyResult<S>[] {
+  const {formatState, ...checkOptions} = options
 
   console.log(name)
   console.log('-'.repeat(60))
 
-  const result = check(model, checkOptions, stateKey)
+  const results = check(model, checkOptions)
 
-  if (result.ok) {
-    console.log(`✓ All invariants hold!`)
-    console.log(`  States explored: ${result.statesExplored}`)
-    console.log(`  Max depth: ${result.maxDepthReached}`)
-
-    // Print liveness results if any
-    if (result.liveness) {
-      const livenessEntries = Object.entries(result.liveness)
-      const satisfied = livenessEntries.filter(([, r]) => r.status === 'satisfied')
-      const inconclusive = livenessEntries.filter(([, r]) => r.status === 'inconclusive')
-
-      if (satisfied.length > 0) {
-        console.log(`  Liveness satisfied: ${satisfied.map(([name]) => name).join(', ')}`)
-      }
-      if (inconclusive.length > 0) {
-        console.log(`  Liveness inconclusive:`)
-        for (const [propName, r] of inconclusive) {
-          if (r.status === 'inconclusive') {
-            console.log(`    - ${propName}: ${r.reason}`)
-          }
-        }
-      }
-    }
-  } else {
-    console.log(`✗ Violation: ${result.violation}`)
+  if (results.length === 0) {
+    console.log(`(no properties)`)
     console.log()
-    console.log('Trace:')
-    console.log(formatTrace(result.trace, formatState))
+    return results
+  }
+
+  for (const r of results) {
+    switch (r.status) {
+      case 'satisfied':
+        console.log(`  ✓ ${r.name}: satisfied`)
+        break
+      case 'inconclusive':
+        console.log(`  ⚠ ${r.name}: inconclusive`)
+        console.log(`    ${r.reason}`)
+        break
+      case 'violated':
+        console.log(`  ✗ ${r.name}: VIOLATED`)
+        console.log()
+        console.log('  Prefix:')
+        console.log(formatTrace(r.path, formatState))
+        console.log()
+        console.log('  Cycle:')
+        console.log(formatTrace(r.cycle, formatState))
+        break
+    }
   }
 
   console.log()
-  return result
+  return results
 }
 
 // =============================================================================
@@ -1344,88 +1339,3 @@ export function eventualReplicator<S extends object>(
 // =============================================================================
 
 export * from './temporal'
-
-// =============================================================================
-// Temporal property checking integration
-// =============================================================================
-
-import {checkTemporal, type TemporalCheckResult, type TemporalProp} from './temporal'
-
-/**
- * Check temporal properties on a model using Büchi automaton and nested DFS
- */
-export function checkTemporalProperties<S>(
-  model: Model<S>,
-  properties: TemporalProp<S>[],
-  options: {maxStates?: number; stateKey?: (state: S) => string} = {},
-): TemporalCheckResult<S>[] {
-  const maxStates = options.maxStates ?? 10000
-  const stateKey = options.stateKey ?? JSON.stringify
-
-  // Get successors from model
-  const getSuccessors = (state: S): S[] => {
-    try {
-      const transitions = runAllNonDet(() => model.next(state))
-      const successors: S[] = []
-      const seen = new Set<string>()
-
-      for (const result of transitions) {
-        const transArray = Array.isArray(result) ? result : [result]
-        for (const {state: nextState} of transArray) {
-          const key = stateKey(nextState)
-          if (!seen.has(key)) {
-            seen.add(key)
-            successors.push(nextState)
-          }
-        }
-      }
-      return successors
-    } catch {
-      return [] // No successors (terminal state or guard failed)
-    }
-  }
-
-  // Check each temporal property
-  const results: TemporalCheckResult<S>[] = []
-
-  for (const prop of properties) {
-    const result = checkTemporal(prop, model.init, getSuccessors, stateKey, maxStates)
-    results.push(result)
-  }
-
-  return results
-}
-
-/**
- * Run temporal property checking and print results
- */
-export function runTemporal<S>(
-  name: string,
-  model: Model<S>,
-  properties: TemporalProp<S>[],
-  options: {maxStates?: number; stateKey?: (state: S) => string; formatState?: (state: S) => string} = {},
-): TemporalCheckResult<S>[] {
-  console.log(name)
-  console.log('-'.repeat(60))
-
-  const results = checkTemporalProperties(model, properties, options)
-
-  for (const result of results) {
-    switch (result.status) {
-      case 'satisfied':
-        console.log(`  ✓ ${result.name}: satisfied`)
-        break
-      case 'violated':
-        console.log(`  ✗ ${result.name}: VIOLATED`)
-        console.log(`    Counterexample cycle found (${result.cycle.length} states)`)
-        break
-      case 'inconclusive':
-        console.log(`  ⚠ ${result.name}: inconclusive`)
-        console.log(`    ${result.reason}`)
-        break
-    }
-  }
-
-  console.log()
-  return results
-}

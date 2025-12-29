@@ -35,7 +35,7 @@ run(
       {name: 'count <= 5', check: (ctx) => ctx.state.count <= 5},
     ],
   }),
-  {maxDepth: 10},
+  {maxStates: 5000},
 )
 
 // =============================================================================
@@ -74,7 +74,7 @@ run(
       },
     ],
   }),
-  {maxDepth: 10},
+  {maxStates: 5000},
 )
 
 // =============================================================================
@@ -116,7 +116,7 @@ run(
       {name: 'value <= 5', check: (ctx) => ctx.state.value <= 5},
     ],
   }),
-  {maxDepth: 10},
+  {maxStates: 5000},
 )
 
 // =============================================================================
@@ -169,7 +169,7 @@ const resourceModel: Model<ResourceState> = {
 }
 
 run('Demo 4: Raw Model with oneOf() and when() (advanced)', resourceModel, {
-  maxDepth: 8,
+  maxStates: 5000,
   formatState: (s) => `  available: ${s.available}, allocated: [${s.allocated.join(', ')}]`,
 })
 
@@ -199,7 +199,7 @@ const filterModel: Model<FilterState> = {
 }
 
 run('Demo 5: Empty oneOf (all choices filtered out)', filterModel, {
-  maxDepth: 5,
+  maxStates: 2000,
   formatState: (s) => `  items: [${s.items.join(', ')}]`,
 })
 console.log('  (Note: paths with no even items are automatically pruned)')

@@ -31,7 +31,7 @@ const counterModel: Model<CounterState> = {
 }
 
 run('Example 1: Counter with oneOf([1, 2, 3]) steps', counterModel, {
-  maxDepth: 5,
+  maxStates: 1000,
   formatState: (s) => `  count: ${s.count}`,
 })
 
@@ -82,7 +82,7 @@ const resourceModel: Model<ResourceState> = {
 }
 
 run('Example 2: Conditional oneOf (nested/dependent)', resourceModel, {
-  maxDepth: 10,
+  maxStates: 2000,
   formatState: (s) => `  locked: ${s.locked}, value: ${s.value}`,
 })
 
@@ -150,7 +150,7 @@ const multiActorModel: Model<MultiActorState> = {
 }
 
 run('Example 3: Multiple actors using oneOf for scheduling', multiActorModel, {
-  maxDepth: 6,
+  maxStates: 2000,
   formatState: (s) => `  counter: ${s.sharedCounter}, actor1Done: ${s.actor1Done}, actor2Done: ${s.actor2Done}`,
 })
 
@@ -191,6 +191,6 @@ const mixedModel: Model<MixedState> = {
 }
 
 run('Example 4: Mixing array returns and oneOf', mixedModel, {
-  maxDepth: 5,
+  maxStates: 2000,
   formatState: (s) => `  x: ${s.x}`,
 })

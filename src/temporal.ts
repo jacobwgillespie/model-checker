@@ -34,6 +34,46 @@ export type TemporalProp<S> =
   | {type: 'release'; left: TemporalProp<S>; right: TemporalProp<S>}
   | {type: 'weakUntil'; left: TemporalProp<S>; right: TemporalProp<S>}
 
+/**
+ * Lift a temporal property over `S` to operate over `T` by projecting `T -> S`.
+ *
+ * This is useful for "wrapper" system states like:
+ *   type StepState<S> = { state: S; action: string | null }
+ *
+ * where you want existing state-only formulas (`TemporalProp<S>`) to keep working
+ * by evaluating atoms against `step.state`.
+ */
+export function liftTemporalProp<S, T>(prop: TemporalProp<S>, project: (t: T) => S): TemporalProp<T> {
+  switch (prop.type) {
+    case 'atom':
+      return atom(prop.name, (t) => prop.check(project(t)))
+    case 'true':
+      return tt()
+    case 'false':
+      return ff()
+    case 'not':
+      return not(liftTemporalProp(prop.inner, project))
+    case 'and':
+      return and(...prop.children.map((c) => liftTemporalProp(c, project)))
+    case 'or':
+      return or(...prop.children.map((c) => liftTemporalProp(c, project)))
+    case 'implies':
+      return implies(liftTemporalProp(prop.left, project), liftTemporalProp(prop.right, project))
+    case 'next':
+      return next(liftTemporalProp(prop.inner, project))
+    case 'always':
+      return always(liftTemporalProp(prop.inner, project))
+    case 'eventually':
+      return eventually(liftTemporalProp(prop.inner, project))
+    case 'until':
+      return until(liftTemporalProp(prop.left, project), liftTemporalProp(prop.right, project))
+    case 'release':
+      return release(liftTemporalProp(prop.left, project), liftTemporalProp(prop.right, project))
+    case 'weakUntil':
+      return weakUntil(liftTemporalProp(prop.left, project), liftTemporalProp(prop.right, project))
+  }
+}
+
 // =============================================================================
 // DSL Functions
 // =============================================================================
@@ -632,59 +672,6 @@ function expandTableau<S>(initialTodo: Set<string>, formulaByKey: Map<string, Te
   return results
 }
 
-// =============================================================================
-// LTL to Büchi Automaton - Correct Implementation
-// =============================================================================
-//
-// This implementation uses a direct approach:
-// 1. For simple formulas (always, eventually with atoms), use direct checking
-// 2. For complex formulas, build a proper Büchi automaton
-//
-// The key insight is that we're checking if a formula is VIOLATED, which means
-// checking if the NEGATION of the formula has an accepting run.
-
-/**
- * Check if a formula is a "simple" formula that can be evaluated at a state
- */
-function isStatePredicate<S>(formula: TemporalProp<S>): boolean {
-  switch (formula.type) {
-    case 'true':
-    case 'false':
-    case 'atom':
-      return true
-    case 'not':
-      return isStatePredicate(formula.inner)
-    case 'and':
-    case 'or':
-      return formula.children.every(isStatePredicate)
-    case 'implies':
-      return isStatePredicate(formula.left) && isStatePredicate(formula.right)
-    case 'next':
-    case 'always':
-    case 'eventually':
-    case 'until':
-    case 'release':
-    case 'weakUntil':
-      return false
-  }
-}
-
-/**
- * Extract the inner predicate from always(P) or eventually(P)
- * Note: kept for future use
- */
-function _extractInnerPredicate<S>(
-  formula: TemporalProp<S>,
-): {type: 'always' | 'eventually'; inner: TemporalProp<S>} | null {
-  if (formula.type === 'always' && isStatePredicate(formula.inner)) {
-    return {type: 'always', inner: formula.inner}
-  }
-  if (formula.type === 'eventually' && isStatePredicate(formula.inner)) {
-    return {type: 'eventually', inner: formula.inner}
-  }
-  return null
-}
-
 /**
  * Convert LTL formula to Generalized Büchi Automaton
  * This is a simplified but correct implementation for basic formulas.
@@ -864,6 +851,33 @@ export function ltlToBuchi<S>(formula: TemporalProp<S>): BuchiAutomaton<S> {
 // =============================================================================
 
 /**
+ * A fairness constraint ("justice set") that must be visited infinitely often.
+ *
+ * Under SCC-based emptiness checking, this is implemented by requiring that the
+ * accepting SCC intersects each fairness set.
+ */
+export interface FairnessConstraint<S> {
+  name: string
+  holds: Predicate<S>
+}
+
+export interface TemporalCheckOptions<S> {
+  /**
+   * Fairness constraints (justice sets) that must be satisfied by the counterexample
+   * cycle to count as a real violation.
+   */
+  fairness?: FairnessConstraint<S>[]
+
+  /**
+   * How to "stutter" a terminal state to produce an infinite trace.
+   * Default is identity (`s => s`).
+   *
+   * For action-aware wrapper states, this should typically clear the action.
+   */
+  stutter?: (state: S) => S
+}
+
+/**
  * Result of temporal property checking
  */
 export type TemporalCheckResult<S> =
@@ -913,8 +927,9 @@ export function checkTemporal<S>(
   getSuccessors: (state: S) => S[],
   stateKey: (state: S) => string,
   maxStates = 10000,
+  options: TemporalCheckOptions<S> = {},
 ): TemporalCheckResult<S> {
-  return checkTemporalBuchi(formula, getInitialStates, getSuccessors, stateKey, maxStates)
+  return checkTemporalBuchi(formula, getInitialStates, getSuccessors, stateKey, maxStates, options)
 }
 
 /**
@@ -926,8 +941,11 @@ function checkTemporalBuchi<S>(
   getSuccessors: (state: S) => S[],
   stateKey: (state: S) => string,
   maxStates: number,
+  options: TemporalCheckOptions<S>,
 ): TemporalCheckResult<S> {
   const name = getName(formula)
+  const fairness = options.fairness ?? []
+  const stutter = options.stutter ?? ((s: S) => s)
 
   // We check if ¬φ has an accepting run. If yes => φ is violated.
   const negatedFormula = not(formula)
@@ -971,7 +989,7 @@ function checkTemporalBuchi<S>(
     if (!ps) continue
 
     const sysSuccs = getSuccessors(ps.systemState)
-    const effectiveSysSuccs = sysSuccs.length === 0 ? [ps.systemState] : sysSuccs // terminal stuttering
+    const effectiveSysSuccs = sysSuccs.length === 0 ? [stutter(ps.systemState)] : sysSuccs // terminal stuttering
     const buchiSuccs = ba.transitions.get(ps.buchiStateId) ?? new Set<string>()
 
     const succKeys: string[] = []
@@ -1051,6 +1069,7 @@ function checkTemporalBuchi<S>(
 
   let witnessStart: string | null = null
   let witnessScc: Set<string> | null = null
+  let witnessFairness: string[] = []
 
   for (let idx = order.length - 1; idx >= 0; idx--) {
     const v = order[idx]
@@ -1089,20 +1108,46 @@ function checkTemporalBuchi<S>(
       cyclic = succs.includes(acceptingNode)
     }
 
-    if (cyclic) {
-      witnessStart = acceptingNode
-      witnessScc = new Set(comp)
-      break
+    if (!cyclic) continue
+
+    // Fairness: the SCC must intersect each fairness set.
+    const fairnessWitnesses: string[] = []
+    let fair = true
+    for (const fc of fairness) {
+      let w: string | null = null
+      for (const k of comp) {
+        const ps = nodes.get(k)
+        if (!ps) continue
+        if (fc.holds(ps.systemState)) {
+          w = k
+          break
+        }
+      }
+      if (!w) {
+        fair = false
+        break
+      }
+      fairnessWitnesses.push(w)
     }
+
+    if (!fair) continue
+
+    witnessStart = acceptingNode
+    witnessScc = new Set(comp)
+    witnessFairness = fairnessWitnesses
+    break
   }
 
   if (!witnessStart || !witnessScc) {
     return {status: 'satisfied', name}
   }
 
+  const entryKey = witnessStart
+  const scc = witnessScc
+
   // Reconstruct a path from an initial product state to the cycle entry using BFS predecessors.
   const pathKeys: string[] = []
-  let cur: string | null = witnessStart
+  let cur: string | null = entryKey
   while (cur !== null) {
     pathKeys.push(cur)
     cur = pred.get(cur) ?? null
@@ -1110,202 +1155,70 @@ function checkTemporalBuchi<S>(
   pathKeys.reverse()
   const pathToCycle = pathKeys.map((k) => nodes.get(k)?.systemState).filter((s): s is S => s !== undefined)
 
-  // Find a concrete cycle within the SCC, starting and ending at witnessStart.
-  const startKey = witnessStart
-  const startSuccs = (adj.get(startKey) ?? []).filter((k) => witnessScc.has(k))
+  // Find a concrete FAIR cycle within the SCC, starting and ending at witnessStart.
+  const startKey = entryKey
 
-  let cycleKeys: string[] = []
-  if (witnessScc.size === 1) {
-    // Must be a self-loop to be cyclic.
-    cycleKeys = [startKey, startKey]
-  } else if (startSuccs.length === 0) {
-    cycleKeys = [startKey]
-  } else {
-    const first = startSuccs[0]
-    const q: string[] = [first]
+  function pathWithinScc(from: string, to: string): string[] | null {
+    if (from === to) return [from]
+    const q: string[] = [from]
     const prev = new Map<string, string | null>()
-    prev.set(first, null)
+    prev.set(from, null)
 
-    while (q.length > 0 && !prev.has(startKey)) {
+    while (q.length > 0) {
       const x = q.shift()
       if (!x) break
       const succs = adj.get(x) ?? []
       for (const y of succs) {
-        if (!witnessScc.has(y)) continue
+        if (!scc.has(y)) continue
         if (prev.has(y)) continue
         prev.set(y, x)
+        if (y === to) {
+          q.length = 0
+          break
+        }
         q.push(y)
       }
     }
 
-    if (!prev.has(startKey)) {
-      cycleKeys = [startKey]
-    } else {
-      const backPath: string[] = []
-      let t: string | null = startKey
-      while (t !== null) {
-        backPath.push(t)
-        t = prev.get(t) ?? null
-      }
-      backPath.reverse() // first .. startKey
-      cycleKeys = [startKey, ...backPath]
+    if (!prev.has(to)) return null
+    const out: string[] = []
+    let cur: string | null = to
+    while (cur !== null) {
+      out.push(cur)
+      cur = prev.get(cur) ?? null
+    }
+    out.reverse()
+    return out
+  }
+
+  // Targets we want to visit on the loop to satisfy fairness (if any).
+  const targets: string[] = []
+  for (const k of witnessFairness) {
+    if (k !== startKey) targets.push(k)
+  }
+
+  let cycleKeys: string[] = []
+  if (scc.size === 1) {
+    // Must be a self-loop to be cyclic; fairness witnesses (if any) are the same node.
+    cycleKeys = [startKey, startKey]
+  } else {
+    cycleKeys = [startKey]
+    let curKey = startKey
+
+    for (const t of targets) {
+      const p = pathWithinScc(curKey, t)
+      if (!p) continue
+      cycleKeys.push(...p.slice(1))
+      curKey = t
+    }
+
+    const back = pathWithinScc(curKey, startKey)
+    if (back) {
+      cycleKeys.push(...back.slice(1))
     }
   }
 
   const cycle = cycleKeys.map((k) => nodes.get(k)?.systemState).filter((s): s is S => s !== undefined)
 
   return {status: 'violated', name, pathToCycle, cycle}
-}
-
-// Keep the old Büchi-based implementation for reference (unused)
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
-function _checkTemporalBuchiOld<S>(
-  formula: TemporalProp<S>,
-  getInitialStates: () => S[],
-  getSuccessors: (state: S) => S[],
-  stateKey: (state: S) => string,
-  maxStates: number,
-): TemporalCheckResult<S> {
-  // We check the NEGATION of the formula
-  // If ¬φ has an accepting run, then φ is violated
-  const negatedFormula = not(formula)
-  const buchi = ltlToBuchi(negatedFormula)
-
-  // Product state: (system state key, buchi state id)
-  type ProductState = {systemState: S; buchiStateId: string}
-
-  const productKey = (ps: ProductState) => `${stateKey(ps.systemState)}#${ps.buchiStateId}`
-
-  // Nested DFS
-  const visited1 = new Set<string>()
-  const visited2 = new Set<string>()
-  const onStack = new Set<string>()
-
-  let statesExplored = 0
-  const result: {violation: {cycle: S[]; pathToCycle: S[]} | null} = {violation: null}
-
-  // Get initial product states
-  function getInitialProductStates(): ProductState[] {
-    const res: ProductState[] = []
-    for (const systemState of getInitialStates()) {
-      for (const buchiStateId of buchi.initialStates) {
-        const labels = buchi.stateLabels.get(buchiStateId) ?? new Set()
-        if (stateMatchesBuchiState(systemState, labels, buchi.atomCheckers)) {
-          res.push({systemState, buchiStateId})
-        }
-      }
-    }
-    return res
-  }
-
-  // Get successor product states
-  function getProductSuccessors(ps: ProductState): ProductState[] {
-    const res: ProductState[] = []
-    const systemSuccessors = getSuccessors(ps.systemState)
-    const buchiSuccessors = buchi.transitions.get(ps.buchiStateId) ?? new Set()
-
-    for (const nextSystem of systemSuccessors) {
-      for (const nextBuchiId of buchiSuccessors) {
-        const labels = buchi.stateLabels.get(nextBuchiId) ?? new Set()
-        if (stateMatchesBuchiState(nextSystem, labels, buchi.atomCheckers)) {
-          res.push({systemState: nextSystem, buchiStateId: nextBuchiId})
-        }
-      }
-    }
-    return res
-  }
-
-  // First DFS
-  function dfs1(ps: ProductState, path: S[]): boolean {
-    if (statesExplored >= maxStates) return false
-    statesExplored++
-
-    const key = productKey(ps)
-    if (visited1.has(key)) return false
-    visited1.add(key)
-    onStack.add(key)
-
-    const successors = getProductSuccessors(ps)
-    for (const succ of successors) {
-      if (!visited1.has(productKey(succ))) {
-        if (dfs1(succ, [...path, succ.systemState])) {
-          return true
-        }
-      }
-    }
-
-    // Post-order: if accepting, launch second DFS
-    if (buchi.acceptingStates.has(ps.buchiStateId)) {
-      if (dfs2(ps, ps, path)) {
-        return true
-      }
-    }
-
-    onStack.delete(key)
-    return false
-  }
-
-  // Second DFS: look for cycle back to accepting state
-  function dfs2(start: ProductState, current: ProductState, pathToCycle: S[]): boolean {
-    if (statesExplored >= maxStates) return false
-
-    const startKey = productKey(start)
-    const currentKey = productKey(current)
-
-    if (visited2.has(currentKey)) return false
-    visited2.add(currentKey)
-
-    const successors = getProductSuccessors(current)
-    for (const succ of successors) {
-      const succKey = productKey(succ)
-
-      // Found cycle back to start!
-      if (succKey === startKey) {
-        result.violation = {
-          pathToCycle,
-          cycle: [start.systemState, current.systemState, succ.systemState],
-        }
-        return true
-      }
-
-      // Continue search if on stack (reachable from start)
-      if (onStack.has(succKey)) {
-        if (dfs2(start, succ, pathToCycle)) {
-          return true
-        }
-      }
-    }
-
-    return false
-  }
-
-  // Run nested DFS from all initial states
-  for (const initPs of getInitialProductStates()) {
-    visited2.clear()
-    if (dfs1(initPs, [initPs.systemState])) {
-      break
-    }
-  }
-
-  const name = getName(formula)
-
-  if (result.violation !== null) {
-    const violation = result.violation
-    return {
-      status: 'violated',
-      name,
-      cycle: violation.cycle,
-      pathToCycle: violation.pathToCycle,
-    }
-  }
-
-  if (statesExplored >= maxStates) {
-    return {
-      status: 'inconclusive',
-      name,
-      reason: `state limit reached (${maxStates} states)`,
-    }
-  }
-
-  return {status: 'satisfied', name}
 }

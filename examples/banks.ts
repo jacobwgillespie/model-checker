@@ -102,7 +102,7 @@ const mutexModel: Model<MutexState> = {
 }
 
 run('Mutex model (correct)', mutexModel, {
-  maxDepth: 20,
+  maxStates: 5000,
   formatState: formatMutex,
 })
 
@@ -153,7 +153,7 @@ const buggyMutexModel: Model<MutexState> = {
 }
 
 run('BUGGY mutex model (allows both to enter critical)', buggyMutexModel, {
-  maxDepth: 20,
+  maxStates: 5000,
   formatState: formatMutex,
 })
 
@@ -220,6 +220,6 @@ const bankModel: Model<BankState> = {
 }
 
 run('Bank transfer model (with pruning)', bankModel, {
-  maxDepth: 30,
+  maxStates: 10000,
   formatState: (s) => `  accounts: [${s.accounts.join(', ')}]`,
 })

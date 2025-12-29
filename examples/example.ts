@@ -77,7 +77,7 @@ run(
       {name: 'no dangling links', check: (ctx) => (ctx.state.blobLink ? ctx.state.blobS3 === 'exists' : true)},
     ],
   }),
-  {maxDepth: 25},
+  {maxStates: 20000},
 )
 
 // =============================================================================
@@ -126,7 +126,7 @@ run(
       {name: 'no dangling links', check: (ctx) => (ctx.state.blobLink ? ctx.state.blobS3 === 'exists' : true)},
     ],
   }),
-  {maxDepth: 25},
+  {maxStates: 20000},
 )
 
 console.log('='.repeat(70))
