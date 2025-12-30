@@ -261,11 +261,18 @@ export function batch(fn: () => void): void {
     batchWouldYield = false
   }
 
+  let threw = false
   try {
     fn()
+  } catch (e) {
+    threw = true
+    throw e
   } finally {
     batchDepth--
-    if (batchDepth === 0 && batchWouldYield) {
+    // IMPORTANT: do not let a deferred yield override a real error/guard/done.
+    // If the batch body throws, we must preserve that exception (especially GuardFailed)
+    // instead of converting it into a YieldPoint at batch exit.
+    if (!threw && batchDepth === 0 && batchWouldYield) {
       // biome-ignore lint/correctness/noUnsafeFinally: we're throwing an error that will be caught by the caller
       throw new YieldPoint()
     }
@@ -935,8 +942,11 @@ function runWithYieldPoints<S extends object, L extends Record<string, unknown>>
 
       operationCount++
 
+      const isReplay = operationCount <= opLog.length
+
       // Should we yield BEFORE this read?
-      if (operationCount > targetPc) {
+      // Only yield for NEW operations beyond what we've already executed/logged.
+      if (!isReplay && operationCount > targetPc) {
         if (batchDepth > 0) {
           // In a batch - defer yield until batch ends
           batchWouldYield = true
@@ -945,8 +955,8 @@ function runWithYieldPoints<S extends object, L extends Record<string, unknown>>
         }
       }
 
-      // Operations 1..targetPc-1: replay using logged values
-      if (operationCount <= opLog.length) {
+      // Operations already executed in a prior segment: replay using logged values
+      if (isReplay) {
         const loggedValue = opLog[operationCount - 1].value
         newOpLog.push({value: loggedValue})
         return loggedValue
@@ -960,7 +970,17 @@ function runWithYieldPoints<S extends object, L extends Record<string, unknown>>
     set(target, prop, value) {
       operationCount++
 
-      // Always write to working copy
+      const isReplay = operationCount <= opLog.length
+      if (isReplay) {
+        // IMPORTANT: don't re-apply a previously executed write.
+        // The current shared state already includes the effects of earlier writes (possibly overwritten by others),
+        // and replaying would incorrectly revert concurrent updates.
+        const loggedValue = opLog[operationCount - 1].value
+        newOpLog.push({value: loggedValue})
+        return true
+      }
+
+      // New write: apply to working copy
       Reflect.set(target, prop, value)
 
       // Log the written value
