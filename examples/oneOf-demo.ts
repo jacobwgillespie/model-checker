@@ -144,9 +144,6 @@ const multiActorModel: Model<MultiActorState> = {
       },
     },
   ],
-
-  // Use symmetry: if both done, order doesn't matter for the final value
-  symmetry: (state) => state,
 }
 
 run('Example 3: Multiple actors using oneOf for scheduling', multiActorModel, {

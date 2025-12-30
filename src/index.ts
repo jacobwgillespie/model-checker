@@ -118,8 +118,15 @@ export interface CheckOptions<S> {
   /** Additional action-aware LTL properties (over StepState) */
   stepProperties?: TemporalProp<StepState<S>>[]
   /**
-   * Symmetry reduction can be unsound for arbitrary LTL unless it's proven compatible.
-   * Default: 'expert' (use model.symmetry if provided).
+   * Whether to apply `model.symmetry` (if provided).
+   *
+   * Symmetry reduction is an optimization and can be **unsound** for arbitrary LTL/fairness
+   * unless your symmetry function preserves the relevant observations (atoms) and the
+   * transition structure (and, for fairness, enabledness/action identity).
+   *
+   * Defaults:
+   * - If `fairness` is `"none"`: `"expert"` (use `model.symmetry` if provided)
+   * - If `fairness` is `"weak" | "strong"` (or a custom fairness spec): `"none"`
    */
   symmetryMode?: SymmetryMode
 }

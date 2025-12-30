@@ -15,6 +15,7 @@ import {
   process,
   processEntityModel,
   release,
+  type StepState,
   type TemporalProp,
   until,
   weakUntil,
@@ -1325,5 +1326,49 @@ describe('fairness integration (process scheduler)', () => {
 
     const strongFair = check(model, {properties: [eventuallyServed], maxStates: 5000, fairness: 'strong'})
     expect(strongFair[0].status).toBe('satisfied')
+  })
+})
+
+describe('stepProperties (action-aware LTL)', () => {
+  const actionIs = <S>(action: string) => atom<StepState<S>>(`action == ${action}`, (step) => step.action === action)
+
+  test('satisfied: if action X occurs, next action is Y', () => {
+    type S = {phase: 0 | 1}
+
+    const model: Model<S> = {
+      init: () => [{phase: 0}],
+      next: (s) => {
+        if (s.phase === 0) return {action: 'X', state: {phase: 1}}
+        return {action: 'Y', state: {phase: 0}}
+      },
+      invariants: [],
+    }
+
+    const prop = always(implies(actionIs<S>('X'), next(actionIs<S>('Y'))))
+
+    const results = check(model, {stepProperties: [prop], maxStates: 100})
+    expect(results[0].status).toBe('satisfied')
+  })
+
+  test('violated: if action X occurs, next action is not always Y', () => {
+    type S = {phase: 0 | 1}
+
+    const model: Model<S> = {
+      init: () => [{phase: 0}],
+      next: (s) => {
+        if (s.phase === 0) return {action: 'X', state: {phase: 1}}
+        // After X, we can do Y or Z, so "X -> next Y" is violated.
+        return [
+          {action: 'Y', state: {phase: 0}},
+          {action: 'Z', state: {phase: 0}},
+        ]
+      },
+      invariants: [],
+    }
+
+    const prop = always(implies(actionIs<S>('X'), next(actionIs<S>('Y'))))
+
+    const results = check(model, {stepProperties: [prop], maxStates: 100})
+    expect(results[0].status).toBe('violated')
   })
 })
