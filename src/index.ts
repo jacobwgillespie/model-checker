@@ -1,9 +1,12 @@
 import {
   always,
+  and,
   atom,
   checkTemporal,
   eventually,
   type FairnessConstraint,
+  getName,
+  implies,
   liftTemporalProp,
   type TemporalCheckResult,
   type TemporalProp,
@@ -87,8 +90,8 @@ export type PropertyResult<S> =
 /**
  * Fairness mode for LTL model checking
  * - 'none': No fairness constraints (default)
- * - 'weak': Scheduler fairness for process models (excludes starvation cycles)
- * - 'strong': Same as weak for now (enabledness isn't modeled precisely yet)
+ * - 'weak': True weak fairness (justice): if a process is continuously enabled, it must run infinitely often
+ * - 'strong': True strong fairness (compassion): if a process is enabled infinitely often, it must run infinitely often
  */
 export type FairnessMode = 'none' | 'weak' | 'strong'
 
@@ -383,17 +386,6 @@ function enumerateTransitionsFrom<S>(
   return out
 }
 
-function isProcessDoneState(state: unknown, processId: string): boolean {
-  if (typeof state !== 'object' || state === null) return false
-  const obj = state as Record<string, unknown>
-  if (!('__processes' in obj)) return false
-  const procs = obj.__processes
-  if (typeof procs !== 'object' || procs === null) return false
-  const proc = (procs as Record<string, unknown>)[processId]
-  if (typeof proc !== 'object' || proc === null) return false
-  return (proc as Record<string, unknown>).done === true
-}
-
 function inferProcessIdsFromStates<S>(states: S[]): string[] | null {
   for (const s of states) {
     if (typeof s !== 'object' || s === null) continue
@@ -406,34 +398,21 @@ function inferProcessIdsFromStates<S>(states: S[]): string[] | null {
   return null
 }
 
-function buildSchedulerFairnessConstraints<S>(
-  mode: FairnessMode,
-  initialStates: S[],
-): Array<FairnessConstraint<StepState<S>>> {
-  if (mode === 'none') return []
-  const processIds = inferProcessIdsFromStates(initialStates)
-  if (!processIds) return []
-
-  return processIds.map((processId) => ({
-    name: `scheduler:${processId}`,
-    holds: (step) => isProcessDoneState(step.state, processId) || extractProcessId(step.action) === processId,
-  }))
-}
-
 function toTraceSteps<S>(steps: StepState<S>[]): TraceStep<S>[] {
   return steps.map((s) => ({action: s.action, state: s.state}))
 }
 
-function convertTemporalResult<S>(result: TemporalCheckResult<StepState<S>>): PropertyResult<S> {
+function convertTemporalResult<S>(result: TemporalCheckResult<StepState<S>>, overrideName?: string): PropertyResult<S> {
+  const name = overrideName ?? result.name
   switch (result.status) {
     case 'satisfied':
-      return {status: 'satisfied', name: result.name}
+      return {status: 'satisfied', name}
     case 'inconclusive':
-      return {status: 'inconclusive', name: result.name, reason: result.reason}
+      return {status: 'inconclusive', name, reason: result.reason}
     case 'violated':
       return {
         status: 'violated',
-        name: result.name,
+        name,
         path: toTraceSteps(result.pathToCycle),
         cycle: toTraceSteps(result.cycle),
       }
@@ -451,7 +430,8 @@ function convertTemporalResult<S>(result: TemporalCheckResult<StepState<S>>): Pr
 export function check<S>(model: Model<S>, options: CheckOptions<S> = {}): PropertyResult<S>[] {
   const maxStates = options.maxStates ?? 10000
   const stateKey = options.stateKey ?? ((s: S) => JSON.stringify(s))
-  const symmetryMode = options.symmetryMode ?? 'expert'
+  const fairnessOpt = options.fairness ?? 'none'
+  const symmetryMode = options.symmetryMode ?? (fairnessOpt === 'none' ? 'expert' : 'none')
 
   const prune = model.prune ?? (() => true)
   const symmetry = symmetryMode === 'expert' ? (model.symmetry ?? ((s: S) => s)) : (s: S) => s
@@ -470,17 +450,70 @@ export function check<S>(model: Model<S>, options: CheckOptions<S> = {}): Proper
   const initialSteps: StepState<S>[] = initialStates.map((state) => ({state, action: null}))
   const stepKey = (step: StepState<S>) => `${stateKey(step.state)}\u0000${step.action ?? ''}`
 
+  type OutInfo = {
+    transitions: EnumeratedTransition<S>[]
+    enabledProcesses: Set<string>
+  }
+
+  const outCache = new Map<string, OutInfo>()
+
+  const getOutInfo = (state: S): OutInfo => {
+    const k = stateKey(state)
+    const cached = outCache.get(k)
+    if (cached) return cached
+
+    const transitions = enumerateTransitionsFrom(model, state, prune, symmetry, stateKey)
+    const enabledProcesses = new Set<string>()
+    for (const t of transitions) {
+      const pid = extractProcessId(t.action)
+      if (pid) enabledProcesses.add(pid)
+    }
+
+    const info: OutInfo = {transitions, enabledProcesses}
+    outCache.set(k, info)
+    return info
+  }
+
+  const getEnabledSet = (state: S): ReadonlySet<string> => getOutInfo(state).enabledProcesses
+
   const getSuccessors = (step: StepState<S>): StepState<S>[] => {
-    const transitions = enumerateTransitionsFrom(model, step.state, prune, symmetry, stateKey)
-    return transitions.map((t) => ({state: t.state, action: t.action}))
+    return getOutInfo(step.state).transitions.map((t) => ({state: t.state, action: t.action}))
   }
 
   // Fairness
-  const fairnessOpt = options.fairness ?? 'none'
-  const fairnessConstraints: Array<FairnessConstraint<StepState<S>>> =
-    typeof fairnessOpt === 'string'
-      ? buildSchedulerFairnessConstraints(fairnessOpt, initialStates)
-      : fairnessOpt.constraints
+  const fairnessConstraints: Array<FairnessConstraint<StepState<S>>> = []
+  let strongFairnessAssumptions: TemporalProp<StepState<S>> | null = null
+
+  if (typeof fairnessOpt === 'string') {
+    const processIds = inferProcessIdsFromStates(initialStates)
+    if (processIds) {
+      if (fairnessOpt === 'weak') {
+        // True weak fairness (justice): on the cycle, for each process p, we must visit a state where:
+        //   ¬enabled_p ∨ ran_p
+        for (const processId of processIds) {
+          fairnessConstraints.push({
+            name: `weakFairness:${processId}`,
+            holds: (step) => !getEnabledSet(step.state).has(processId) || extractProcessId(step.action) === processId,
+          })
+        }
+      } else if (fairnessOpt === 'strong') {
+        // True strong fairness (compassion) via LTL assumptions:
+        //   (GF enabled_p) -> (GF ran_p)
+        const enabledAtom = (processId: string) =>
+          atom(`enabled(${processId})`, (step: StepState<S>) => getEnabledSet(step.state).has(processId))
+        const ranAtom = (processId: string) =>
+          atom(`ran(${processId})`, (step: StepState<S>) => extractProcessId(step.action) === processId)
+
+        strongFairnessAssumptions = and(
+          ...processIds.map((processId) =>
+            implies(always(eventually(enabledAtom(processId))), always(eventually(ranAtom(processId)))),
+          ),
+        )
+      }
+    }
+  } else {
+    fairnessConstraints.push(...fairnessOpt.constraints)
+  }
 
   // Compile properties (state-only -> step-state)
   const stepProps: TemporalProp<StepState<S>>[] = []
@@ -507,11 +540,13 @@ export function check<S>(model: Model<S>, options: CheckOptions<S> = {}): Proper
   // Run checks
   const results: PropertyResult<S>[] = []
   for (const prop of stepProps) {
-    const r = checkTemporal(prop, () => initialSteps, getSuccessors, stepKey, maxStates, {
+    const propName = getName(prop)
+    const formula = strongFairnessAssumptions ? implies(strongFairnessAssumptions, prop) : prop
+    const r = checkTemporal(formula, () => initialSteps, getSuccessors, stepKey, maxStates, {
       fairness: fairnessConstraints,
       stutter: (step) => ({state: step.state, action: null}),
     })
-    results.push(convertTemporalResult(r))
+    results.push(convertTemporalResult(r, propName))
   }
 
   return results

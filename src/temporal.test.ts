@@ -3,6 +3,7 @@ import {
   always,
   and,
   atom,
+  batch,
   check,
   done,
   eventually,
@@ -17,6 +18,7 @@ import {
   type TemporalProp,
   until,
   weakUntil,
+  when,
 } from './index'
 
 // =============================================================================
@@ -1275,5 +1277,53 @@ describe('fairness integration (process scheduler)', () => {
 
     const weakFair = check(model, {properties: [requestResponse], maxStates: 2000, fairness: 'weak'})
     expect(weakFair[0].status).toBe('satisfied')
+  })
+
+  test('weak vs strong: enabled infinitely often but not continuously', () => {
+    interface State {
+      flag: boolean
+      served: boolean
+    }
+
+    // `flag` toggles every step. `server` can only run when flag is true.
+    // There is an infinite execution that always runs `toggler`, where:
+    // - `server` is enabled infinitely often (every other state)
+    // - but never runs
+    // This violates ◇served under weak fairness, but is excluded by strong fairness.
+    const toggler = process<State>()({
+      actions: {
+        toggle: (s) => {
+          batch(() => {
+            s.flag = !s.flag
+          })
+        },
+      },
+    })
+
+    const server = process<State>()({
+      actions: {
+        serve: (s) => {
+          when(s.flag)
+          s.served = true
+        },
+      },
+    })
+
+    const model = processEntityModel({
+      init: {flag: false, served: false},
+      processes: {toggler, server},
+      invariants: [],
+    })
+
+    const eventuallyServed = eventually(atom('served', (s) => getShared<State>(s).served))
+
+    const noFair = check(model, {properties: [eventuallyServed], maxStates: 5000, fairness: 'none'})
+    expect(noFair[0].status).toBe('violated')
+
+    const weakFair = check(model, {properties: [eventuallyServed], maxStates: 5000, fairness: 'weak'})
+    expect(weakFair[0].status).toBe('violated')
+
+    const strongFair = check(model, {properties: [eventuallyServed], maxStates: 5000, fairness: 'strong'})
+    expect(strongFair[0].status).toBe('satisfied')
   })
 })

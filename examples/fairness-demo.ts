@@ -1,4 +1,4 @@
-import {check, done, type PropertyResult, process, processEntityModel, type TraceStep} from '../src'
+import {check, done, type PropertyResult, process, processEntityModel, type TraceStep, when} from '../src'
 
 // =============================================================================
 // Fairness Demo: Liveness Properties
@@ -143,6 +143,80 @@ for (const r of results2b) {
 }
 console.log()
 
+// With strong fairness
+const results2c = check(model2, {maxStates: 20000, fairness: 'strong'})
+console.log('Result (strong fairness):')
+for (const r of results2c) {
+  printPropertyResult(r, true)
+}
+console.log()
+
+// =============================================================================
+// Demo 3: Weak vs Strong fairness (intermittent enabledness)
+// =============================================================================
+
+console.log('='.repeat(70))
+console.log('Demo 3: Weak vs Strong Fairness (intermittent enabledness)')
+console.log('='.repeat(70))
+console.log()
+console.log('A toggler flips a flag each step. A server can only run when the flag is true.')
+console.log('Liveness: "served eventually becomes true"')
+console.log()
+console.log('No fairness: allows starvation schedules → violates liveness')
+console.log('Weak fairness: still allows starvation if the server is not continuously enabled')
+console.log('Strong fairness: excludes cycles where the server is enabled infinitely often but never runs')
+console.log()
+
+interface ToggleServe {
+  flag: boolean
+  served: boolean
+}
+
+const toggler = process<ToggleServe>()({
+  actions: {
+    toggle: (s) => {
+      s.flag = !s.flag
+    },
+  },
+})
+
+const server = process<ToggleServe>()({
+  actions: {
+    serve: (s) => {
+      when(s.flag)
+      s.served = true
+    },
+  },
+})
+
+const model3 = processEntityModel({
+  init: {flag: false, served: false},
+  processes: {toggler, server},
+  invariants: [],
+  liveness: [{name: 'served eventually becomes true', check: (ctx) => ctx.state.served}],
+})
+
+const results3a = check(model3, {maxStates: 20000, fairness: 'none'})
+console.log('Result (no fairness):')
+for (const r of results3a) {
+  printPropertyResult(r, true)
+}
+console.log()
+
+const results3b = check(model3, {maxStates: 20000, fairness: 'weak'})
+console.log('Result (weak fairness):')
+for (const r of results3b) {
+  printPropertyResult(r, true)
+}
+console.log()
+
+const results3c = check(model3, {maxStates: 20000, fairness: 'strong'})
+console.log('Result (strong fairness):')
+for (const r of results3c) {
+  printPropertyResult(r, true)
+}
+console.log()
+
 // =============================================================================
 // Summary
 // =============================================================================
@@ -153,6 +227,6 @@ console.log('='.repeat(70))
 console.log()
 console.log('Fairness Modes:')
 console.log('  none:  allow starvation schedules (may violate liveness)')
-console.log('  weak:  scheduler fairness for process models (excludes starvation cycles)')
-console.log('  strong: currently same as weak (enabledness is not modeled precisely yet)')
+console.log('  weak:  true weak fairness (continuously enabled → runs infinitely often)')
+console.log('  strong: true strong fairness (enabled infinitely often → runs infinitely often)')
 console.log('='.repeat(70))

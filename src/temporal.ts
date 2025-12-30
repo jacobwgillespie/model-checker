@@ -929,20 +929,6 @@ export function checkTemporal<S>(
   maxStates = 10000,
   options: TemporalCheckOptions<S> = {},
 ): TemporalCheckResult<S> {
-  return checkTemporalBuchi(formula, getInitialStates, getSuccessors, stateKey, maxStates, options)
-}
-
-/**
- * Büchi-based checking for complex formulas (fallback)
- */
-function checkTemporalBuchi<S>(
-  formula: TemporalProp<S>,
-  getInitialStates: () => S[],
-  getSuccessors: (state: S) => S[],
-  stateKey: (state: S) => string,
-  maxStates: number,
-  options: TemporalCheckOptions<S>,
-): TemporalCheckResult<S> {
   const name = getName(formula)
   const fairness = options.fairness ?? []
   const stutter = options.stutter ?? ((s: S) => s)
