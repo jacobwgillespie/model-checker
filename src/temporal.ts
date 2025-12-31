@@ -17,10 +17,25 @@
 export type Predicate<S> = (state: S) => boolean
 
 /**
+ * Internal identity for an atomic proposition.
+ *
+ * This is intentionally distinct from the user-provided `name`, which is
+ * display-only. Two atoms may share the same name without being conflated.
+ */
+export type AtomId = string
+
+let nextAtomIdCounter = 0
+function nextAtomId(): AtomId {
+  // Use a simple, deterministic ID that avoids delimiters used by formulaKey()
+  // (e.g. commas). This ID only needs to be unique within a single runtime.
+  return `a${(nextAtomIdCounter++).toString(36)}`
+}
+
+/**
  * Temporal property AST node
  */
 export type TemporalProp<S> =
-  | {type: 'atom'; name: string; check: Predicate<S>}
+  | {type: 'atom'; id: AtomId; name: string; check: Predicate<S>}
   | {type: 'true'}
   | {type: 'false'}
   | {type: 'not'; inner: TemporalProp<S>}
@@ -46,7 +61,9 @@ export type TemporalProp<S> =
 export function liftTemporalProp<S, T>(prop: TemporalProp<S>, project: (t: T) => S): TemporalProp<T> {
   switch (prop.type) {
     case 'atom':
-      return atom(prop.name, (t) => prop.check(project(t)))
+      // Preserve atom identity across lifting so formulas that reuse the same atom
+      // (by reference) continue to share an internal ID.
+      return {type: 'atom', id: prop.id, name: prop.name, check: (t) => prop.check(project(t))}
     case 'true':
       return tt()
     case 'false':
@@ -82,7 +99,7 @@ export function liftTemporalProp<S, T>(prop: TemporalProp<S>, project: (t: T) =>
  * Create an atomic proposition (leaf predicate)
  */
 export function atom<S>(name: string, check: Predicate<S>): TemporalProp<S> {
-  return {type: 'atom', name, check}
+  return {type: 'atom', id: nextAtomId(), name, check}
 }
 
 /**
@@ -369,7 +386,7 @@ function collectAtoms<S>(prop: TemporalProp<S>): Map<string, Predicate<S>> {
   function visit(p: TemporalProp<S>) {
     switch (p.type) {
       case 'atom':
-        atoms.set(p.name, p.check)
+        atoms.set(p.id, p.check)
         break
       case 'not':
       case 'next':
@@ -401,7 +418,7 @@ function collectAtoms<S>(prop: TemporalProp<S>): Map<string, Predicate<S>> {
 function formulaKey<S>(prop: TemporalProp<S>): string {
   switch (prop.type) {
     case 'atom':
-      return `A:${prop.name}`
+      return `A:${prop.id}`
     case 'true':
       return 'T'
     case 'false':
@@ -896,16 +913,16 @@ function stateMatchesBuchiState<S>(
   for (const label of buchiStateLabels) {
     if (label.startsWith('A:')) {
       // Positive atom
-      const atomName = label.substring(2)
-      const checker = atomCheckers.get(atomName)
+      const atomId = label.substring(2)
+      const checker = atomCheckers.get(atomId)
       // If checker exists and returns false, the state doesn't match
       if (checker?.(systemState) === false) {
         return false
       }
     } else if (label.startsWith('N:A:')) {
       // Negated atom
-      const atomName = label.substring(4)
-      const checker = atomCheckers.get(atomName)
+      const atomId = label.substring(4)
+      const checker = atomCheckers.get(atomId)
       // If checker exists and returns true, the negated atom fails
       if (checker?.(systemState) === true) {
         return false
