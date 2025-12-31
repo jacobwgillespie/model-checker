@@ -973,15 +973,6 @@ function runWithYieldPoints<S extends object, L extends Record<string, unknown>>
       operationCount++
       const isReplay = operationCount <= opLog.length
 
-      // Yield BEFORE reads (unless replaying)
-      if (!isReplay && operationCount > targetPc) {
-        if (batchDepth > 0) {
-          batchWouldYield = true
-        } else {
-          throw new YieldPoint()
-        }
-      }
-
       if (isReplay) {
         const loggedValue = opLog[operationCount - 1].value
         newOpLog.push({value: loggedValue})
@@ -993,6 +984,15 @@ function runWithYieldPoints<S extends object, L extends Record<string, unknown>>
 
       const result = op.perform()
       newOpLog.push({value: toLogValue(result)})
+
+      if (operationCount > targetPc) {
+        if (batchDepth > 0) {
+          batchWouldYield = true
+        } else {
+          throw new YieldPoint()
+        }
+      }
+
       return result
     },
     write: (op) => {
@@ -1420,5 +1420,5 @@ export function eventualReplicator<S extends object>(
 // Re-export temporal logic module
 // =============================================================================
 
-export * from './temporal'
 export * from './state-key'
+export * from './temporal'
