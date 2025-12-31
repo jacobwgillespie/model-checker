@@ -374,6 +374,179 @@ export interface BuchiAutomaton<S> {
 }
 
 // =============================================================================
+// Simplification
+// =============================================================================
+
+function isLiteralKey(key: string): boolean {
+  return key.startsWith('A:') || key.startsWith('N:A:')
+}
+
+function literalComplementKey(key: string): string | null {
+  if (key.startsWith('A:')) return `N:${key}` // A:x -> N:A:x
+  if (key.startsWith('N:A:')) return key.slice(2) // N:A:x -> A:x
+  return null
+}
+
+/**
+ * Best-effort formula simplification (constant folding + basic boolean rewrites).
+ *
+ * This is intentionally conservative: it only applies local equivalences that are
+ * valid in standard LTL on infinite traces (terminal states are treated as stuttering).
+ *
+ * Primary motivation: avoid returning "inconclusive" for trivially-true properties
+ * like `always(tt())` when exploration hits `maxStates`.
+ */
+export function simplifyTemporalProp<S>(prop: TemporalProp<S>): TemporalProp<S> {
+  switch (prop.type) {
+    case 'atom':
+    case 'true':
+    case 'false':
+      return prop
+
+    case 'not': {
+      const inner = simplifyTemporalProp(prop.inner)
+      if (inner.type === 'true') return ff()
+      if (inner.type === 'false') return tt()
+      if (inner.type === 'not') return simplifyTemporalProp(inner.inner)
+      return {type: 'not', inner}
+    }
+
+    case 'and': {
+      const out: TemporalProp<S>[] = []
+      for (const c of prop.children) {
+        const sc = simplifyTemporalProp(c)
+        if (sc.type === 'false') return ff()
+        if (sc.type === 'true') continue
+        if (sc.type === 'and') {
+          out.push(...sc.children)
+        } else {
+          out.push(sc)
+        }
+      }
+
+      if (out.length === 0) return tt()
+      if (out.length === 1) return out[0]
+
+      // Deduplicate + detect contradictions at the literal level.
+      const seen = new Map<string, TemporalProp<S>>()
+      for (const c of out) {
+        const k = formulaKey(c)
+        if (seen.has(k)) continue
+        if (isLiteralKey(k)) {
+          const comp = literalComplementKey(k)
+          if (comp && seen.has(comp)) return ff()
+        }
+        seen.set(k, c)
+      }
+
+      const deduped = [...seen.values()]
+      if (deduped.length === 0) return tt()
+      if (deduped.length === 1) return deduped[0]
+      return {type: 'and', children: deduped}
+    }
+
+    case 'or': {
+      const out: TemporalProp<S>[] = []
+      for (const c of prop.children) {
+        const sc = simplifyTemporalProp(c)
+        if (sc.type === 'true') return tt()
+        if (sc.type === 'false') continue
+        if (sc.type === 'or') {
+          out.push(...sc.children)
+        } else {
+          out.push(sc)
+        }
+      }
+
+      if (out.length === 0) return ff()
+      if (out.length === 1) return out[0]
+
+      // Deduplicate + detect tautologies at the literal level.
+      const seen = new Map<string, TemporalProp<S>>()
+      for (const c of out) {
+        const k = formulaKey(c)
+        if (seen.has(k)) continue
+        if (isLiteralKey(k)) {
+          const comp = literalComplementKey(k)
+          if (comp && seen.has(comp)) return tt()
+        }
+        seen.set(k, c)
+      }
+
+      const deduped = [...seen.values()]
+      if (deduped.length === 0) return ff()
+      if (deduped.length === 1) return deduped[0]
+      return {type: 'or', children: deduped}
+    }
+
+    case 'implies': {
+      const left = simplifyTemporalProp(prop.left)
+      const right = simplifyTemporalProp(prop.right)
+      if (left.type === 'false') return tt()
+      if (left.type === 'true') return right
+      if (right.type === 'true') return tt()
+      if (right.type === 'false') return simplifyTemporalProp(not(left))
+      return {type: 'implies', left, right}
+    }
+
+    case 'next': {
+      const inner = simplifyTemporalProp(prop.inner)
+      if (inner.type === 'true') return tt()
+      if (inner.type === 'false') return ff()
+      return {type: 'next', inner}
+    }
+
+    case 'always': {
+      const inner = simplifyTemporalProp(prop.inner)
+      if (inner.type === 'true') return tt()
+      if (inner.type === 'false') return ff()
+      if (inner.type === 'always') return inner
+      return {type: 'always', inner}
+    }
+
+    case 'eventually': {
+      const inner = simplifyTemporalProp(prop.inner)
+      if (inner.type === 'true') return tt()
+      if (inner.type === 'false') return ff()
+      if (inner.type === 'eventually') return inner
+      return {type: 'eventually', inner}
+    }
+
+    case 'until': {
+      const left = simplifyTemporalProp(prop.left)
+      const right = simplifyTemporalProp(prop.right)
+      if (right.type === 'true') return tt()
+      if (right.type === 'false') return ff()
+      if (left.type === 'false') return right
+      if (formulaKey(left) === formulaKey(right)) return right
+      return {type: 'until', left, right}
+    }
+
+    case 'release': {
+      const left = simplifyTemporalProp(prop.left)
+      const right = simplifyTemporalProp(prop.right)
+      if (right.type === 'true') return tt()
+      if (right.type === 'false') return ff()
+      if (left.type === 'true') return right
+      if (left.type === 'false') return always(right)
+      if (formulaKey(left) === formulaKey(right)) return right
+      return {type: 'release', left, right}
+    }
+
+    case 'weakUntil': {
+      const left = simplifyTemporalProp(prop.left)
+      const right = simplifyTemporalProp(prop.right)
+      if (right.type === 'true') return tt()
+      if (right.type === 'false') return always(left)
+      if (left.type === 'true') return tt()
+      if (left.type === 'false') return right
+      if (formulaKey(left) === formulaKey(right)) return right
+      return {type: 'weakUntil', left, right}
+    }
+  }
+}
+
+// =============================================================================
 // LTL to Büchi Automaton Conversion
 // =============================================================================
 
@@ -444,16 +617,6 @@ function formulaKey<S>(prop: TemporalProp<S>): string {
     case 'weakUntil':
       return `W:${formulaKey(prop.left)},${formulaKey(prop.right)}`
   }
-}
-
-function isLiteralKey(key: string): boolean {
-  return key.startsWith('A:') || key.startsWith('N:A:')
-}
-
-function literalComplementKey(key: string): string | null {
-  if (key.startsWith('A:')) return `N:${key}` // A:p -> N:A:p
-  if (key.startsWith('N:A:')) return key.slice(2) // N:A:p -> A:p
-  return null
 }
 
 function buildFormulaMap<S>(root: TemporalProp<S>): Map<string, TemporalProp<S>> {
@@ -950,8 +1113,15 @@ export function checkTemporal<S>(
   const fairness = options.fairness ?? []
   const stutter = options.stutter ?? ((s: S) => s)
 
+  // Short-circuit trivially true properties so bounded exploration doesn't
+  // incorrectly return "inconclusive" for tautologies like always(tt()).
+  const simplified = simplifyTemporalProp(formula)
+  if (simplified.type === 'true') {
+    return {status: 'satisfied', name}
+  }
+
   // We check if ¬φ has an accepting run. If yes => φ is violated.
-  const negatedFormula = not(formula)
+  const negatedFormula = simplifyTemporalProp(not(simplified))
   const ba = ltlToBuchi(negatedFormula)
 
   type ProductState = {systemState: S; buchiStateId: string}
