@@ -1161,74 +1161,58 @@ export function processEntityModel<S extends object, P extends Record<string, Pr
     proc: ProcessEntityDef<S, Record<string, unknown>>,
     isNewAction: boolean,
   ): Transition<FullState> {
-    // Track current execution state (mutated as we chain through actions)
-    let currentState = state
-    let currentProcState = procState
-    let currentActionName = initialActionName
-    let currentIsNew = isNewAction
-    let actionLabel = `${processId}:${initialActionName}`
+    const actionLabel = `${processId}:${initialActionName}`
+    const initialLocal = isNewAction
+      ? (procState.local as Record<string, unknown>)
+      : (procState.initialLocal as Record<string, unknown>)
 
-    // Loop until we yield or terminate
-    while (true) {
-      const initialLocal = currentIsNew
-        ? (currentProcState.local as Record<string, unknown>)
-        : (currentProcState.initialLocal as Record<string, unknown>)
+    const actionFn = proc.actions[initialActionName]
 
-      const actionFn = proc.actions[currentActionName]
+    // Run action with yield point tracking
+    const {nextState, nextLocal, yielded, terminated, newOpLog} = runWithYieldPoints(
+      state.__shared,
+      procState.opLog as OpLogEntry[],
+      initialLocal,
+      actionFn,
+      procState.pc,
+    )
 
-      // Run action with yield point tracking
-      const {nextState, nextLocal, yielded, terminated, newOpLog} = runWithYieldPoints(
-        currentState.__shared,
-        currentProcState.opLog as OpLogEntry[],
-        initialLocal,
-        actionFn,
-        currentProcState.pc,
-      )
-
-      // Build next full state
-      const nextFullState: FullState = {
-        __shared: nextState,
-        __processes: structuredClone(currentState.__processes),
-      }
-
-      const nextProcState = (nextFullState.__processes as Record<string, ProcessInstanceState<unknown>>)[processId]
-      nextProcState.local = nextLocal
-
-      if (terminated) {
-        // Process explicitly called done() - mark as terminated
-        nextProcState.action = null
-        nextProcState.pc = 0
-        nextProcState.opLog = []
-        nextProcState.initialLocal = nextLocal
-        nextProcState.done = true
-        return {action: `${actionLabel}[done]`, state: nextFullState}
-      } else if (yielded) {
-        // Yielded - save state for continuation
-        nextProcState.action = currentActionName
-        nextProcState.pc++
-        nextProcState.opLog = newOpLog
-        nextProcState.initialLocal = structuredClone(initialLocal)
-        return {action: `${actionLabel}[${nextProcState.pc}]`, state: nextFullState}
-      } else {
-        // Action completed without yielding - chain to next action
-        // Reset process state for next action
-        nextProcState.action = null
-        nextProcState.pc = 0
-        nextProcState.opLog = []
-        nextProcState.initialLocal = nextLocal
-
-        // Pick next action using oneOf (outer runAllNonDet explores all branches)
-        const nextActionNames = Object.keys(proc.actions)
-        const nextActionName = oneOf(nextActionNames)
-
-        // Update loop variables and continue
-        currentState = nextFullState
-        currentProcState = nextProcState
-        currentActionName = nextActionName
-        currentIsNew = true
-        actionLabel = `${actionLabel} → ${processId}:${nextActionName}`
-      }
+    // Build next full state
+    const nextFullState: FullState = {
+      __shared: nextState,
+      __processes: structuredClone(state.__processes),
     }
+
+    const nextProcState = (nextFullState.__processes as Record<string, ProcessInstanceState<unknown>>)[processId]
+    nextProcState.local = nextLocal
+
+    if (terminated) {
+      // Process explicitly called done() - mark as terminated
+      nextProcState.action = null
+      nextProcState.pc = 0
+      nextProcState.opLog = []
+      nextProcState.initialLocal = nextLocal
+      nextProcState.done = true
+      return {action: `${actionLabel}[done]`, state: nextFullState}
+    }
+
+    if (yielded) {
+      // Yielded - save state for continuation
+      nextProcState.action = initialActionName
+      nextProcState.pc++
+      nextProcState.opLog = newOpLog
+      nextProcState.initialLocal = structuredClone(initialLocal)
+      return {action: `${actionLabel}[${nextProcState.pc}]`, state: nextFullState}
+    }
+
+    // Action completed without yielding - return control to the scheduler.
+    // The process remains alive (unless it called done()) and will select its next action
+    // on a subsequent step.
+    nextProcState.action = null
+    nextProcState.pc = 0
+    nextProcState.opLog = []
+    nextProcState.initialLocal = nextLocal
+    return {action: `${actionLabel}[complete]`, state: nextFullState}
   }
 
   return {
