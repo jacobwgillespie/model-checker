@@ -1,3 +1,4 @@
+import {createDeepProxy} from './proxy'
 import {
   always,
   and,
@@ -899,6 +900,74 @@ type InternalState<S, P extends Record<string, ProcessEntityDef<S, any>>> = {
 }
 
 /**
+ * Bun's structuredClone() resets RegExp.lastIndex to 0.
+ * For model checking, we want RegExp to behave like a normal mutable value in state,
+ * so we patch the cloned graph to preserve lastIndex.
+ */
+function cloneForModelChecker<T>(value: T): T {
+  const cloned = structuredClone(value) as T
+  patchRegExpLastIndex(value, cloned)
+  return cloned
+}
+
+function patchRegExpLastIndex(original: unknown, cloned: unknown): void {
+  const seen = new WeakMap<object, object>()
+  const stack: Array<[unknown, unknown]> = [[original, cloned]]
+
+  while (stack.length > 0) {
+    // biome-ignore lint/style/noNonNullAssertion: stack.length checked
+    const [o, c] = stack.pop()!
+    if (typeof o !== 'object' || o === null) continue
+    if (typeof c !== 'object' || c === null) continue
+
+    const prev = seen.get(o)
+    if (prev) continue
+    seen.set(o, c)
+
+    if (o instanceof RegExp && c instanceof RegExp) {
+      c.lastIndex = o.lastIndex
+    }
+
+    if (o instanceof Map && c instanceof Map) {
+      const oEntries = [...o.entries()]
+      const cEntries = [...c.entries()]
+      const n = Math.min(oEntries.length, cEntries.length)
+      for (let i = 0; i < n; i++) {
+        const [ok, ov] = oEntries[i]
+        const [ck, cv] = cEntries[i]
+        stack.push([ok, ck])
+        stack.push([ov, cv])
+      }
+      continue
+    }
+
+    if (o instanceof Set && c instanceof Set) {
+      const oVals = [...o.values()]
+      const cVals = [...c.values()]
+      const n = Math.min(oVals.length, cVals.length)
+      for (let i = 0; i < n; i++) {
+        stack.push([oVals[i], cVals[i]])
+      }
+      continue
+    }
+
+    if (Array.isArray(o) && Array.isArray(c)) {
+      const n = Math.min(o.length, c.length)
+      for (let i = 0; i < n; i++) {
+        stack.push([o[i], c[i]])
+      }
+      continue
+    }
+
+    // For other objects, traverse own properties (including symbols).
+    for (const k of Reflect.ownKeys(o)) {
+      // biome-ignore lint/suspicious/noExplicitAny: dynamic key access in clone patching
+      stack.push([(o as any)[k], (c as any)[k]])
+    }
+  }
+}
+
+/**
  * Run a process action with yield point tracking and operation logging.
  *
  * Yield points occur on SHARED state access only:
@@ -926,79 +995,11 @@ function runWithYieldPoints<S extends object, L extends Record<string, unknown>>
   targetPc: number,
 ): {nextState: S; nextLocal: L; yielded: boolean; terminated: boolean; newOpLog: OpLogEntry[]} {
   let operationCount = 0
-  const stateWork = structuredClone(currentState)
+  const stateWork = cloneForModelChecker(currentState)
   // Start from INITIAL local state, not the state at yield point
   // This ensures guards and other early code see consistent values during replay
-  const localWork = structuredClone(initialLocal)
+  const localWork = cloneForModelChecker(initialLocal)
   const newOpLog: OpLogEntry[] = []
-
-  // Shared state proxy: yields on READS and WRITES
-  const stateProxy = new Proxy(stateWork, {
-    get(target, prop, receiver) {
-      // Skip symbol properties (internal JS stuff)
-      if (typeof prop === 'symbol') {
-        return Reflect.get(target, prop, receiver)
-      }
-
-      operationCount++
-
-      const isReplay = operationCount <= opLog.length
-
-      // Should we yield BEFORE this read?
-      // Only yield for NEW operations beyond what we've already executed/logged.
-      if (!isReplay && operationCount > targetPc) {
-        if (batchDepth > 0) {
-          // In a batch - defer yield until batch ends
-          batchWouldYield = true
-        } else {
-          throw new YieldPoint()
-        }
-      }
-
-      // Operations already executed in a prior segment: replay using logged values
-      if (isReplay) {
-        const loggedValue = opLog[operationCount - 1].value
-        newOpLog.push({value: loggedValue})
-        return loggedValue
-      }
-
-      // New operation: use live value
-      const liveValue = Reflect.get(target, prop, receiver)
-      newOpLog.push({value: liveValue})
-      return liveValue
-    },
-    set(target, prop, value) {
-      operationCount++
-
-      const isReplay = operationCount <= opLog.length
-      if (isReplay) {
-        // IMPORTANT: don't re-apply a previously executed write.
-        // The current shared state already includes the effects of earlier writes (possibly overwritten by others),
-        // and replaying would incorrectly revert concurrent updates.
-        const loggedValue = opLog[operationCount - 1].value
-        newOpLog.push({value: loggedValue})
-        return true
-      }
-
-      // New write: apply to working copy
-      Reflect.set(target, prop, value)
-
-      // Log the written value
-      newOpLog.push({value})
-
-      // Should we yield AFTER this write?
-      if (operationCount > targetPc) {
-        if (batchDepth > 0) {
-          // In a batch - defer yield until batch ends
-          batchWouldYield = true
-        } else {
-          throw new YieldPoint()
-        }
-      }
-
-      return true
-    },
-  })
 
   // Local state proxy: NO yields (local state is per-process, invisible to others)
   // Local reads and writes happen normally - they're re-executed on each replay
@@ -1012,8 +1013,90 @@ function runWithYieldPoints<S extends object, L extends Record<string, unknown>>
     },
   })
 
+  let unwrapShared: (value: unknown) => unknown = (v) => v
+  function toLogValue(value: unknown): unknown {
+    const unwrapped = unwrapShared(value)
+    if (typeof unwrapped === 'object' && unwrapped !== null) {
+      return structuredClone(unwrapped)
+    }
+    return unwrapped
+  }
+
+  const {
+    proxy: stateProxy,
+    unwrap,
+    patchBuiltinsForSharedViews,
+  } = createDeepProxy(stateWork, {
+    read: (op) => {
+      operationCount++
+      const isReplay = operationCount <= opLog.length
+
+      // Yield BEFORE reads (unless replaying)
+      if (!isReplay && operationCount > targetPc) {
+        if (batchDepth > 0) {
+          batchWouldYield = true
+        } else {
+          throw new YieldPoint()
+        }
+      }
+
+      if (isReplay) {
+        const loggedValue = opLog[operationCount - 1].value
+        newOpLog.push({value: loggedValue})
+        if (loggedValue !== null && typeof loggedValue === 'object') {
+          return op.perform()
+        }
+        return loggedValue
+      }
+
+      const result = op.perform()
+      newOpLog.push({value: toLogValue(result)})
+      return result
+    },
+    write: (op) => {
+      operationCount++
+      const isReplay = operationCount <= opLog.length
+
+      if (isReplay) {
+        const loggedValue = opLog[operationCount - 1].value
+        newOpLog.push({value: loggedValue})
+        if (op.type === 'set') return true
+        if (loggedValue !== null && typeof loggedValue === 'object') {
+          // Avoid returning a detached object clone for mutators that return `this`.
+          return op.target
+        }
+        return loggedValue
+      }
+
+      const result = op.perform()
+      if (op.type === 'set') {
+        newOpLog.push({value: toLogValue(op.value)})
+      } else {
+        newOpLog.push({value: toLogValue(result)})
+      }
+
+      // Yield AFTER writes
+      if (operationCount > targetPc) {
+        if (batchDepth > 0) {
+          batchWouldYield = true
+        } else {
+          throw new YieldPoint()
+        }
+      }
+
+      return op.type === 'set' ? true : result
+    },
+  })
+
+  unwrapShared = unwrap
+
   try {
-    action(stateProxy, localProxy)
+    const restoreBuiltins = patchBuiltinsForSharedViews()
+    try {
+      action(stateProxy, localProxy)
+    } finally {
+      restoreBuiltins()
+    }
     // Action completed without yielding or terminating
     return {nextState: stateWork, nextLocal: localWork, yielded: false, terminated: false, newOpLog}
   } catch (e) {
