@@ -1022,10 +1022,6 @@ export function checkTemporal<S>(
     if (hitLimit) break
   }
 
-  if (hitLimit) {
-    return {status: 'inconclusive', name, reason: `state limit reached (${maxStates} product states)`}
-  }
-
   // Build reverse graph for SCC computation
   const rev = new Map<string, string[]>()
   for (const [from, tos] of adj) {
@@ -1142,6 +1138,12 @@ export function checkTemporal<S>(
   }
 
   if (!witnessStart || !witnessScc) {
+    // If we exhausted exploration, no accepting SCC exists => satisfied.
+    // If we hit the exploration limit, we can't conclude satisfaction, but we *can*
+    // still report violated if an accepting SCC was already found above.
+    if (hitLimit) {
+      return {status: 'inconclusive', name, reason: `state limit reached (${maxStates} product states)`}
+    }
     return {status: 'satisfied', name}
   }
 

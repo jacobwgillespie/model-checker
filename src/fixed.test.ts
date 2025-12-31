@@ -266,4 +266,31 @@ describe('bugs fixed', () => {
     const [result] = check(model, {properties: [prop], maxStates: 200})
     expect(result?.status).toBe('satisfied')
   })
+
+  test('BUG: hitting maxStates should still report violated if a counterexample SCC is already visible', () => {
+    type S = {step: number}
+
+    // A model with an obvious violating cycle at step=0 ("stay"),
+    // plus an unbounded branch to ensure we hit the product-state limit.
+    const model: Model<S> = {
+      init: () => [{step: 0}],
+      next: (s) => {
+        if (s.step === 0) {
+          return [
+            {action: 'stay', state: {step: 0}}, // violating cycle
+            {action: 'go', state: {step: 1}}, // unbounded branch
+          ]
+        }
+        return {action: 'inc', state: {step: s.step + 1}}
+      },
+      invariants: [],
+    }
+
+    const prop = eventually(atom('step>=10', (s: S) => s.step >= 10))
+
+    // With a very small maxStates, exploration will hit the limit on the unbounded branch.
+    // We should still report VIOLATED because the "stay at 0" cycle is already visible.
+    const [result] = check(model, {properties: [prop], maxStates: 5})
+    expect(result?.status).toBe('violated')
+  })
 })
