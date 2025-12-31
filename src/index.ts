@@ -1,5 +1,6 @@
 import {clone} from './clone'
 import {createDeepProxy} from './proxy'
+import {objectId} from './state-key'
 import {
   always,
   and,
@@ -111,7 +112,7 @@ export type SymmetryMode = 'none' | 'expert'
 export interface CheckOptions<S> {
   /** Maximum product states to explore (default: 10000) */
   maxStates?: number
-  /** Key function for states (default: JSON.stringify) */
+  /** Key function for states (default: objectId; cycle-safe and Map/Set-aware) */
   stateKey?: (state: S) => string
   /** Fairness constraints/mode (default: 'none') */
   fairness?: FairnessOption<S>
@@ -445,7 +446,7 @@ function convertTemporalResult<S>(result: TemporalCheckResult<StepState<S>>, ove
  */
 export function check<S>(model: Model<S>, options: CheckOptions<S> = {}): PropertyResult<S>[] {
   const maxStates = options.maxStates ?? 10000
-  const stateKey = options.stateKey ?? ((s: S) => JSON.stringify(s))
+  const stateKey = options.stateKey ?? ((s: S) => objectId(s))
   const fairnessOpt = options.fairness ?? 'none'
   const symmetryMode = options.symmetryMode ?? (fairnessOpt === 'none' ? 'expert' : 'none')
 
@@ -599,7 +600,7 @@ export interface ExploreOptions<S> {
   maxDepth?: number
   /** Maximum states to explore (default: 10000) */
   maxStates?: number
-  /** Key function for states (default: JSON.stringify) */
+  /** Key function for states (default: objectId; cycle-safe and Map/Set-aware) */
   stateKey?: (state: S) => string
   /** Symmetry reduction mode (default: 'expert') */
   symmetryMode?: SymmetryMode
@@ -612,7 +613,7 @@ export interface ExploreOptions<S> {
 export function explore<S>(model: Model<S>, options: ExploreOptions<S> = {}): ExploreResult<S> {
   const maxDepth = options.maxDepth ?? 100
   const maxStates = options.maxStates ?? 10000
-  const stateKey = options.stateKey ?? ((s: S) => JSON.stringify(s))
+  const stateKey = options.stateKey ?? ((s: S) => objectId(s))
   const symmetryMode = options.symmetryMode ?? 'expert'
 
   const symmetry = symmetryMode === 'expert' ? (model.symmetry ?? ((s: S) => s)) : (s: S) => s
@@ -950,7 +951,15 @@ function runWithYieldPoints<S extends object, L extends Record<string, unknown>>
   function toLogValue(value: unknown): unknown {
     const unwrapped = unwrapShared(value)
     if (typeof unwrapped === 'object' && unwrapped !== null) {
-      return structuredClone(unwrapped)
+      try {
+        return structuredClone(unwrapped)
+      } catch {
+        // Some objects are returned by built-ins but are not structuredClone-able (e.g. Map/Set iterators).
+        // For replay, we only need a stable cloneable marker to:
+        // - keep the opLog structuredClone-able
+        // - ensure read-replay continues to re-run the operation (loggedValue is an object)
+        return {__uncloneable: Object.prototype.toString.call(unwrapped)}
+      }
     }
     return unwrapped
   }
@@ -996,7 +1005,18 @@ function runWithYieldPoints<S extends object, L extends Record<string, unknown>>
         if (op.type === 'set') return true
         if (loggedValue !== null && typeof loggedValue === 'object') {
           // Avoid returning a detached object clone for mutators that return `this`.
-          return op.target
+          // But for other methods (e.g. RegExp.exec), the logged object is the real return value.
+          if (op.type === 'call' && typeof op.prop !== 'symbol') {
+            const name = String(op.prop)
+            const returnsThis =
+              (op.target instanceof Map && name === 'set') ||
+              (op.target instanceof Set && name === 'add') ||
+              (op.target instanceof RegExp && name === 'compile') ||
+              (ArrayBuffer.isView(op.target) &&
+                (name === 'copyWithin' || name === 'fill' || name === 'reverse' || name === 'sort'))
+            if (returnsThis) return op.target
+          }
+          return loggedValue
         }
         return loggedValue
       }
@@ -1417,3 +1437,4 @@ export function eventualReplicator<S extends object>(
 // =============================================================================
 
 export * from './temporal'
+export * from './state-key'

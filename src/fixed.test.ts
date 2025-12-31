@@ -1,14 +1,12 @@
 import {describe, expect, test} from 'bun:test'
-import {always, atom, batch, check, done, explore, implies, next, process, processEntityModel, when} from './index'
+import type {Model} from './index'
+import {always, atom, batch, check, done, eventually, explore, implies, next, process, processEntityModel, when} from './index'
 
 function getShared<T>(state: unknown): T {
   return (state as {__shared: T}).__shared
 }
 
-// NOTE: These tests are intentionally expected to FAIL today.
-// They capture suspected bugs/spec mismatches in the current implementation.
-
-describe('failing specs (known bugs) - do not fix implementation yet', () => {
+describe('bugs fixed', () => {
   test('BUG: batch() should make read-modify-write atomic without losing updates between processes', () => {
     interface State {
       count: number
@@ -142,6 +140,130 @@ describe('failing specs (known bugs) - do not fix implementation yet', () => {
     })
 
     const [result] = check(model, {maxStates: 500})
+    expect(result?.status).toBe('satisfied')
+  })
+
+  test('BUG: default stateKey (JSON.stringify) collapses Map states, breaking reachability/liveness', () => {
+    type S = Map<string, number>
+
+    const model: Model<S> = {
+      init: () => [new Map([['x', 0]])],
+      next: (m) => {
+        const n = new Map(m)
+        n.set('x', (n.get('x') ?? 0) + 1)
+        return {action: 'inc', state: n}
+      },
+      invariants: [],
+    }
+
+    // In the real model, x reaches 2 after two steps, so this should be satisfied.
+    const prop = eventually(atom('x==2', (m: S) => (m.get('x') ?? 0) === 2))
+    const [result] = check(model, {properties: [prop], maxStates: 100})
+    expect(result?.status).toBe('satisfied')
+  })
+
+  test('BUG: default stateKey (JSON.stringify) throws on cyclic states', () => {
+    type CyclicState = {x: number; self: CyclicState}
+    const s: CyclicState = {x: 0, self: null as unknown as CyclicState}
+    s.self = s
+
+    const model: Model<CyclicState> = {
+      init: () => [s],
+      next: () => [],
+      invariants: [],
+    }
+
+    // A cyclic (structuredClone-able) state should be checkable under the default options.
+    let results: unknown
+    expect(() => {
+      results = check(model, {
+        properties: [always(atom('true', () => true))],
+        maxStates: 10,
+      })
+    }).not.toThrow()
+
+    // If it didn't throw, the trivial property should be satisfied.
+    const first = (results as Array<{status: string}>)[0]
+    expect(first?.status).toBe('satisfied')
+  })
+
+  test('BUG: replay of RegExp.exec() returns the wrong value (RegExp instead of match array)', () => {
+    interface SharedState {
+      re: RegExp
+    }
+
+    const p = process<SharedState>()<{match: string | null}>({
+      local: {match: null},
+      actions: {
+        find: (s, local) => {
+          // This yields/replays (shared read + RegExp.exec is treated as a write).
+          const m = s.re.exec('a')
+          local.match = m?.[0] ?? null
+          done()
+        },
+      },
+    })
+
+    const model = processEntityModel({
+      init: {re: /a/g},
+      processes: {p},
+      invariants: [
+        {
+          name: 'once done, match should be "a"',
+          check: (ctx) => (ctx.processes.p.done ? ctx.processes.p.local.match === 'a' : true),
+        },
+      ],
+    })
+
+    const [result] = check(model, {maxStates: 2000})
+    expect(result?.status).toBe('satisfied')
+  })
+
+  test('BUG: Map.keys() crashes exploration because iterator return values are not structuredClone-able', () => {
+    interface SharedState {
+      map: Map<string, number>
+    }
+
+    const p = process<SharedState>()({
+      actions: {
+        iter: (s) => {
+          const it = s.map.keys()
+          void it.next()
+          done()
+        },
+      },
+    })
+
+    const model = processEntityModel({
+      init: {map: new Map([['k', 1]])},
+      processes: {p},
+      invariants: [],
+    })
+
+    expect(() => {
+      explore(model, {maxDepth: 3, maxStates: 50})
+    }).not.toThrow()
+  })
+
+  test('BUG: default stateKey conflates {} and {x: undefined}, corrupting transition caching and LTL results', () => {
+    type S = {x?: number}
+
+    const model: Model<S> = {
+      init: () => [{}],
+      next: (s) => {
+        // This is a real semantic distinction in JS: hasOwnProperty vs absent.
+        if (Object.hasOwn(s, 'x')) return {action: 'del', state: {}}
+        return {action: 'add', state: {x: undefined}}
+      },
+      invariants: [],
+    }
+
+    // In the real model, states with "noOwnX" recur forever (toggle add/del),
+    // so □◇noOwnX should be satisfied.
+    const noOwnX = atom('noOwnX', (s: S) => !Object.hasOwn(s, 'x'))
+    const prop = always(eventually(noOwnX))
+
+    const [result] = check(model, {properties: [prop], maxStates: 200})
     expect(result?.status).toBe('satisfied')
   })
 })
