@@ -1304,7 +1304,7 @@ describe('fairness integration (process scheduler)', () => {
     const server = process<State>()({
       actions: {
         serve: (s) => {
-          when(s.flag)
+          when(() => s.flag)
           s.served = true
         },
       },

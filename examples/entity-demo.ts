@@ -11,15 +11,15 @@ interface CounterState {
 const counterProcess = process<CounterState>()({
   actions: {
     increment: (s) => {
-      when(s.count < 5) // Guard: can only increment if < 5
+      when(() => s.count < 5) // Guard: can only increment if < 5
       s.count += 1
     },
     decrement: (s) => {
-      when(s.count > 0) // Guard: can only decrement if > 0
+      when(() => s.count > 0) // Guard: can only decrement if > 0
       s.count -= 1
     },
     double: (s) => {
-      when(s.count > 0 && s.count <= 2) // Guard: only small values
+      when(() => s.count > 0 && s.count <= 2) // Guard: only small values
       s.count *= 2
     },
   },
@@ -52,7 +52,7 @@ const transferProcess = process<BankState>()({
   local: {readValue: 0},
   actions: {
     transfer: (s, local) => {
-      when(s.account1 >= 10)
+      when(() => s.account1 >= 10)
       local.readValue = s.account1 // Read balance
       s.account1 = local.readValue - 10 // Write new balance (could be stale!)
       s.account2 = s.account2 + 10
@@ -88,7 +88,7 @@ interface RaceState {
 const incrementer = process<RaceState>()({
   actions: {
     increment: (s) => {
-      when(s.value < 5)
+      when(() => s.value < 5)
       s.value += 1
     },
   },
@@ -97,7 +97,7 @@ const incrementer = process<RaceState>()({
 const decrementer = process<RaceState>()({
   actions: {
     decrement: (s) => {
-      when(s.value > 0)
+      when(() => s.value > 0)
       s.value -= 1
     },
   },
@@ -136,7 +136,7 @@ const resourceModel: Model<ResourceState> = {
     const action = oneOf(['allocate', 'free'] as const)
 
     if (action === 'allocate') {
-      when(state.available > 0) // Guard: must have resources
+      when(() => state.available > 0) // Guard: must have resources
       const amount = oneOf([1, 2].filter((n) => n <= state.available))
       return {
         action: `allocate ${amount}`,
@@ -146,7 +146,7 @@ const resourceModel: Model<ResourceState> = {
         },
       }
     } else {
-      when(state.allocated.length > 0) // Guard: must have allocated
+      when(() => state.allocated.length > 0) // Guard: must have allocated
       const idx = oneOf(state.allocated.map((_, i) => i))
       const amount = state.allocated[idx]
       return {

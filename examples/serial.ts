@@ -39,7 +39,7 @@ const worker = process<SharedState>()({
   local: {readValue: null as number | null},
   actions: {
     readThenWrite: (s, local) => {
-      when(s.value === 0) // Guard checked at start
+      when(() => s.value === 0) // Guard checked at start
       local.readValue = s.value // Yield point: read shared state
       s.value = (local.readValue ?? 0) + 1 // Yield point: write shared state
       done() // Terminate after completing the operation
@@ -50,7 +50,7 @@ const worker = process<SharedState>()({
 const incrementer = process<SharedState>()({
   actions: {
     increment: (s) => {
-      when(s.value === 0)
+      when(() => s.value === 0)
       s.value += 1 // Compound: read + write, both yield
       done() // Terminate after incrementing
     },

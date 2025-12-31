@@ -88,7 +88,7 @@ describe('bugs fixed', () => {
             // …but then fail a guard, which should prune this action/path entirely.
             // Today, the deferred yield thrown from batch() can override the GuardFailed.
             void s.x
-            when(false)
+            when(() => false)
           })
         },
       },

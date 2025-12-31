@@ -7,8 +7,8 @@ import {done, process, processEntityModel, run, when} from '../src'
 // This demo shows how process-based model checking can detect race conditions
 // in a garbage collection scenario.
 //
-// Key insight: Every shared state read is a yield point, so even guards that
-// check multiple fields can have races between the checks!
+// Key insight: Shared state reads/writes are yield points *except* inside `when(() => ...)`,
+// which evaluates the guard atomically (no yields) to define enabledness.
 
 type BlobDBState = 'exists' | 'marked' | 'deleted'
 type BlobS3State = 'exists' | 'deleted'
@@ -33,14 +33,14 @@ console.log()
 const naiveGC = process<RegistryState>()({
   actions: {
     gc: (s) => {
-      when(s.blobDB === 'exists')
+      when(() => s.blobDB === 'exists')
       s.blobDB = 'marked'
 
       // NAIVE: doesn't check for links!
-      when(s.blobS3 === 'exists')
+      when(() => s.blobS3 === 'exists')
       s.blobS3 = 'deleted'
 
-      when(s.blobDB === 'marked')
+      when(() => s.blobDB === 'marked')
       s.blobDB = 'deleted'
       done()
     },
@@ -50,11 +50,11 @@ const naiveGC = process<RegistryState>()({
 const naivePusher = process<RegistryState>()({
   actions: {
     push: (s) => {
-      when(!s.manifest)
+      when(() => !s.manifest)
       s.manifest = true
 
       // Links even if S3 is deleted!
-      when(s.blobDB !== 'deleted')
+      when(() => s.blobDB !== 'deleted')
       s.blobLink = true
       done()
     },
@@ -81,22 +81,22 @@ run(
 )
 
 // =============================================================================
-// Model 2: "Safe" GC (still has TOCTOU race!)
+// Model 2: "Safe" GC (atomic guards)
 // =============================================================================
-// Even with guards, multi-field checks aren't atomic because each read yields.
-// The race: pusher checks S3 exists, GC deletes S3, pusher creates link.
+// With `when(() => ...)`, multi-field guards are evaluated without yielding,
+// so these checks are atomic with respect to interleavings.
 
 const safeGC = process<RegistryState>()({
   actions: {
     gc: (s) => {
-      when(s.blobDB === 'exists')
+      when(() => s.blobDB === 'exists')
       s.blobDB = 'marked'
 
       // Check for links before deleting
-      when(!s.blobLink && s.blobS3 === 'exists')
+      when(() => !s.blobLink && s.blobS3 === 'exists')
       s.blobS3 = 'deleted'
 
-      when(s.blobDB === 'marked')
+      when(() => s.blobDB === 'marked')
       s.blobDB = 'deleted'
       done()
     },
@@ -106,11 +106,11 @@ const safeGC = process<RegistryState>()({
 const safePusher = process<RegistryState>()({
   actions: {
     push: (s) => {
-      when(!s.manifest)
+      when(() => !s.manifest)
       s.manifest = true
 
       // Check S3 exists before linking - but this isn't atomic!
-      when(s.blobDB === 'exists' && s.blobS3 === 'exists')
+      when(() => s.blobDB === 'exists' && s.blobS3 === 'exists')
       s.blobLink = true
       done()
     },
@@ -118,7 +118,7 @@ const safePusher = process<RegistryState>()({
 })
 
 run(
-  'Model 2: "SAFE" GC (TOCTOU race - guard reads are yield points!)',
+  'Model 2: "SAFE" GC (atomic guards)',
   processEntityModel({
     init: initialState,
     processes: {gc: safeGC, pusher: safePusher},
@@ -132,9 +132,8 @@ run(
 console.log('='.repeat(70))
 console.log('Summary:')
 console.log('  Model 1: Race found - naive GC deletes S3 while pusher creates link')
-console.log('  Model 2: Race found - even guards have TOCTOU (each read yields!)')
+console.log('  Model 2: Safe - atomic guards prevent dangling links')
 console.log('')
-console.log('Key insight: Every shared state read is a yield point.')
-console.log('             Guards checking multiple fields are NOT atomic.')
-console.log('             Real fix requires transactions or locks.')
+console.log('Key insight: shared state reads/writes yield (interleavings),')
+console.log('             but `when(() => ...)` guard evaluation is atomic (no yields).')
 console.log('='.repeat(70))

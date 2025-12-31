@@ -183,7 +183,7 @@ const toggler = process<ToggleServe>()({
 const server = process<ToggleServe>()({
   actions: {
     serve: (s) => {
-      when(s.flag)
+      when(() => s.flag)
       s.served = true
     },
   },

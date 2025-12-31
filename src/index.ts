@@ -153,6 +153,14 @@ let currentNonDet: NonDet | null = null
 let batchDepth = 0
 let batchWouldYield = false
 
+/**
+ * Guard evaluation state.
+ *
+ * While evaluating a guard (`when(() => ...)`), shared reads/writes must NOT yield.
+ * Guards define enabledness / path pruning and should not create intermediate states.
+ */
+let guardDepth = 0
+
 class NonDet {
   private path: number[] = []
   private points: number[] = []
@@ -224,13 +232,20 @@ export function oneOf<T extends unknown[]>(values: T): T[number] {
  * next: (state) => {
  *   const action = oneOf(["increment", "decrement"]);
  *   if (action === "decrement") {
- *     when(state.count > 0); // Only valid if count > 0
+ *     when(() => state.count > 0); // Only valid if count > 0
  *   }
  *   // ...
  * }
  */
-export function when(condition: boolean): asserts condition {
-  if (!condition) {
+export function when(condition: () => boolean): void {
+  guardDepth++
+  let ok = false
+  try {
+    ok = condition()
+  } finally {
+    guardDepth--
+  }
+  if (!ok) {
     throw new GuardFailed()
   }
 }
@@ -300,7 +315,7 @@ class ProcessDone extends Error {
  * const worker = process<State>()({
  *   actions: {
  *     work: (s) => {
- *       when(s.tasksRemaining > 0)
+ *       when(() => s.tasksRemaining > 0)
  *       s.tasksRemaining -= 1
  *       if (s.tasksRemaining === 0) {
  *         done()  // Process terminates
@@ -817,12 +832,12 @@ export interface ProcessEntityDef<S, L> {
  *   local: { count: 0 },
  *   actions: {
  *     increment: (s, local) => {
- *       when(s.value < 10)      // Guard - prunes if false
+ *       when(() => s.value < 10)      // Guard - prunes if false
  *       s.value += 1            // Yield on read+write
  *       local.count += 1        // No yield (local)
  *     },
  *     finish: (s, local) => {
- *       when(local.count >= 3)  // Guard
+ *       when(() => local.count >= 3)  // Guard
  *       done()                  // Explicitly terminate process
  *     },
  *   },
@@ -985,7 +1000,7 @@ function runWithYieldPoints<S extends object, L extends Record<string, unknown>>
       const result = op.perform()
       newOpLog.push({value: toLogValue(result)})
 
-      if (operationCount > targetPc) {
+      if (guardDepth === 0 && operationCount > targetPc) {
         if (batchDepth > 0) {
           batchWouldYield = true
         } else {
@@ -1029,7 +1044,7 @@ function runWithYieldPoints<S extends object, L extends Record<string, unknown>>
       }
 
       // Yield AFTER writes
-      if (operationCount > targetPc) {
+      if (guardDepth === 0 && operationCount > targetPc) {
         if (batchDepth > 0) {
           batchWouldYield = true
         } else {

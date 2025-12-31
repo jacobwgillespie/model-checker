@@ -44,7 +44,7 @@ const incrementer1 = process<CounterState>()({
   local: {read: 0},
   actions: {
     increment: (s, local) => {
-      when(counter.read(s) === 0) // Only run once when counter is 0
+      when(() => counter.read(s) === 0) // Only run once when counter is 0
       local.read = counter.read(s) // Read current value (may be stale!)
       counter.write(s, local.read + 1) // Write to pending
       done()
@@ -56,7 +56,7 @@ const incrementer2 = process<CounterState>()({
   local: {read: 0},
   actions: {
     increment: (s, local) => {
-      when(counter.read(s) === 0) // Only run once when counter is 0
+      when(() => counter.read(s) === 0) // Only run once when counter is 0
       local.read = counter.read(s) // Read current value (may be stale!)
       counter.write(s, local.read + 1) // Write to pending
       done()
@@ -102,7 +102,7 @@ const writer = process<RYWState>()({
   local: {written: false, readBack: ''},
   actions: {
     writeAndRead: (s, local) => {
-      when(!local.written)
+      when(() => !local.written)
       value.write(s, 'updated') // Write to pending
       local.written = true
       local.readBack = value.read(s) // Read from current (might still be 'initial'!)
@@ -148,11 +148,11 @@ const properWriter = process<ProperState>()({
   local: {myWrite: 0},
   actions: {
     writeAndCheck: (s, local) => {
-      when(data.read(s) === 0)
+      when(() => data.read(s) === 0)
       local.myWrite = data.read(s) + 1
       data.write(s, local.myWrite)
       // Check pending (our write) rather than current
-      when(s.data.pending === local.myWrite) // This is always true after our write
+      when(() => s.data.pending === local.myWrite) // This is always true after our write
       done()
     },
   },
