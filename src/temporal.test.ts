@@ -298,6 +298,51 @@ describe('next()', () => {
     const results = checkTemporalProperties(model, [prop], {maxStates: 50})
     expect(results[0].status).toBe('violated')
   })
+
+  test('under fairness: next-only violation should be reported even if initial branching hits maxStates before SCC expansion', () => {
+    type State = {id: number}
+
+    const model: Model<State> = {
+      init: () => [{id: 0}],
+      next: (s) => {
+        if (s.id === 0) {
+          // Huge immediate branching to force the general Büchi/product BFS to hit maxStates
+          // while still having a real fair counterexample available via the first successor.
+          const out: Array<{action: string; state: State}> = [{action: 'to-1', state: {id: 1}}]
+          for (let i = 2; i < 500; i++) {
+            out.push({action: `noise-${i}`, state: {id: i}})
+          }
+          return out
+        }
+        // State 1 has a self-loop, making it a reachable cyclic SCC.
+        if (s.id === 1) {
+          return {action: 'loop', state: {id: 1}}
+        }
+        // Other branches are terminal/self-looping sinks.
+        return {action: 'sink', state: s}
+      },
+      invariants: [],
+    }
+
+    // Property: after the first step, id must be 2. The first successor is id=1, so this is violated.
+    const prop = next(atom('id == 2', (s: State) => s.id === 2))
+
+    // Fairness: only executions that visit id==1 infinitely often are considered.
+    // This makes the (id=1 loop) counterexample trace a *fair* counterexample.
+    const results = check(model, {
+      properties: [prop],
+      maxStates: 25,
+      fairness: {
+        constraints: [
+          {
+            name: 'visit id==1 infinitely often',
+            holds: (step: StepState<State>) => step.state.id === 1,
+          },
+        ],
+      },
+    })
+    expect(results[0].status).toBe('violated')
+  })
 })
 
 // =============================================================================

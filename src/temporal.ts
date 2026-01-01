@@ -1065,6 +1065,397 @@ export type TemporalCheckResult<S> =
   | {status: 'violated'; name: string; cycle: S[]; pathToCycle: S[]}
   | {status: 'inconclusive'; name: string; reason: string}
 
+// =============================================================================
+// Finite-horizon shortcut (boolean + next only)
+// =============================================================================
+
+/**
+ * If a formula is built only from boolean connectives + `next`, it has a finite
+ * horizon (max nested next depth) and can be decided by exploring just that
+ * many steps of the system (no Büchi / cycle needed).
+ *
+ * Returns the horizon `k` (max nested next), or null if the formula includes
+ * unbounded temporal operators (always/eventually/until/release/weakUntil).
+ */
+function finiteHorizonDepth<S>(prop: TemporalProp<S>): number | null {
+  switch (prop.type) {
+    case 'atom':
+    case 'true':
+    case 'false':
+      return 0
+    case 'not':
+      return finiteHorizonDepth(prop.inner)
+    case 'and':
+    case 'or': {
+      let max = 0
+      for (const c of prop.children) {
+        const d = finiteHorizonDepth(c)
+        if (d === null) return null
+        max = Math.max(max, d)
+      }
+      return max
+    }
+    case 'implies': {
+      const l = finiteHorizonDepth(prop.left)
+      const r = finiteHorizonDepth(prop.right)
+      if (l === null || r === null) return null
+      return Math.max(l, r)
+    }
+    case 'next': {
+      const d = finiteHorizonDepth(prop.inner)
+      if (d === null) return null
+      return d + 1
+    }
+    default:
+      return null
+  }
+}
+
+function evalFiniteHorizonOnTrace<S>(prop: TemporalProp<S>, trace: S[], i: number): boolean {
+  switch (prop.type) {
+    case 'atom':
+      // biome-ignore lint/style/noNonNullAssertion: trace length is guaranteed by finiteHorizonDepth()
+      return prop.check(trace[i]!)
+    case 'true':
+      return true
+    case 'false':
+      return false
+    case 'not':
+      return !evalFiniteHorizonOnTrace(prop.inner, trace, i)
+    case 'and': {
+      for (const c of prop.children) {
+        if (!evalFiniteHorizonOnTrace(c, trace, i)) return false
+      }
+      return true
+    }
+    case 'or': {
+      for (const c of prop.children) {
+        if (evalFiniteHorizonOnTrace(c, trace, i)) return true
+      }
+      return false
+    }
+    case 'implies':
+      return !evalFiniteHorizonOnTrace(prop.left, trace, i) || evalFiniteHorizonOnTrace(prop.right, trace, i)
+    case 'next':
+      return evalFiniteHorizonOnTrace(prop.inner, trace, i + 1)
+    default:
+      throw new Error(`Internal error: evalFiniteHorizonOnTrace called with unsupported operator: ${prop.type}`)
+  }
+}
+
+type FairCycleReachability = 'yes' | 'no' | 'inconclusive'
+
+/**
+ * Best-effort check: does `start` have SOME infinite fair extension under our SCC-based
+ * justice semantics? (i.e. can it reach a cyclic SCC that intersects every fairness set).
+ *
+ * If exploration hits `maxStates`, returns "inconclusive" unless a fair SCC was already found.
+ */
+function reachableFairCycleFrom<S>(
+  start: S,
+  getSuccessors: (state: S) => S[],
+  stateKey: (state: S) => string,
+  maxStates: number,
+  fairness: FairnessConstraint<S>[],
+  stutter: (state: S) => S,
+): FairCycleReachability {
+  const nodes = new Map<string, S>()
+  const adj = new Map<string, string[]>()
+
+  const queue: string[] = []
+  const startKey = stateKey(start)
+  nodes.set(startKey, start)
+  queue.push(startKey)
+
+  let hitLimit = false
+
+  while (queue.length > 0) {
+    const k = queue.shift()
+    if (!k) break
+    const s = nodes.get(k)
+    if (!s) continue
+
+    const succs = getSuccessors(s)
+    const effectiveSuccs = succs.length === 0 ? [stutter(s)] : succs
+
+    const succKeys: string[] = []
+    for (const next of effectiveSuccs) {
+      const nk = stateKey(next)
+      succKeys.push(nk)
+
+      if (!nodes.has(nk)) {
+        if (nodes.size >= maxStates) {
+          hitLimit = true
+          break
+        }
+        nodes.set(nk, next)
+        queue.push(nk)
+      }
+    }
+
+    adj.set(k, succKeys)
+    if (hitLimit) break
+  }
+
+  // Build reverse graph for SCC computation
+  const rev = new Map<string, string[]>()
+  for (const [from, tos] of adj) {
+    for (const to of tos) {
+      const arr = rev.get(to)
+      if (arr) arr.push(from)
+      else rev.set(to, [from])
+    }
+  }
+
+  // Kosaraju (iterative) to find SCCs
+  const visited = new Set<string>()
+  const order: string[] = []
+  const allKeys = [...nodes.keys()]
+
+  for (const start of allKeys) {
+    if (visited.has(start)) continue
+    visited.add(start)
+
+    const stack: Array<{v: string; i: number}> = [{v: start, i: 0}]
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1]
+      if (!top) break
+      const succs = adj.get(top.v) ?? []
+      if (top.i < succs.length) {
+        const w = succs[top.i++]
+        if (!w) continue
+        if (!nodes.has(w)) continue
+        if (!visited.has(w)) {
+          visited.add(w)
+          stack.push({v: w, i: 0})
+        }
+      } else {
+        stack.pop()
+        order.push(top.v)
+      }
+    }
+  }
+
+  const assigned = new Set<string>()
+
+  for (let idx = order.length - 1; idx >= 0; idx--) {
+    const v = order[idx]
+    if (!v) continue
+    if (assigned.has(v)) continue
+
+    const comp: string[] = []
+    const stack = [v]
+    assigned.add(v)
+
+    while (stack.length > 0) {
+      const x = stack.pop()
+      if (!x) break
+      comp.push(x)
+      const preds = rev.get(x) ?? []
+      for (const p of preds) {
+        if (!nodes.has(p)) continue
+        if (!assigned.has(p)) {
+          assigned.add(p)
+          stack.push(p)
+        }
+      }
+    }
+
+    // Must contain a cycle (size>1, or a self-loop).
+    let cyclic = comp.length > 1
+    if (!cyclic) {
+      const only = comp[0]
+      if (only) {
+        const succs = adj.get(only) ?? []
+        cyclic = succs.includes(only)
+      }
+    }
+    if (!cyclic) continue
+
+    // Fairness: SCC must intersect each fairness set.
+    let fair = true
+    for (const fc of fairness) {
+      let ok = false
+      for (const k of comp) {
+        const s = nodes.get(k)
+        if (!s) continue
+        if (fc.holds(s)) {
+          ok = true
+          break
+        }
+      }
+      if (!ok) {
+        fair = false
+        break
+      }
+    }
+    if (!fair) continue
+
+    return 'yes'
+  }
+
+  return hitLimit ? 'inconclusive' : 'no'
+}
+
+function checkFiniteHorizon<S>(
+  formula: TemporalProp<S>,
+  horizon: number,
+  getInitialStates: () => S[],
+  getSuccessors: (state: S) => S[],
+  stutter: (state: S) => S,
+  maxStates: number,
+  name: string,
+): TemporalCheckResult<S> {
+  const initials = getInitialStates()
+
+  // No traces => vacuously satisfied
+  if (initials.length === 0) {
+    return {status: 'satisfied', name}
+  }
+
+  let hitLimit = false
+  let explored = 0
+
+  const step = (s: S): S[] => {
+    const succs = getSuccessors(s)
+    return succs.length === 0 ? [stutter(s)] : succs
+  }
+
+  function dfs(trace: S[]): S[] | null {
+    if (hitLimit) return null
+    const depth = trace.length - 1
+
+    if (depth === horizon) {
+      const ok = evalFiniteHorizonOnTrace(formula, trace, 0)
+      return ok ? null : trace
+    }
+
+    // biome-ignore lint/style/noNonNullAssertion: trace is never empty
+    const cur = trace[depth]!
+    for (const nxt of step(cur)) {
+      explored++
+      if (explored > maxStates) {
+        hitLimit = true
+        return null
+      }
+      const found = dfs([...trace, nxt])
+      if (found) return found
+    }
+
+    return null
+  }
+
+  for (const init of initials) {
+    explored++
+    if (explored > maxStates) {
+      hitLimit = true
+      break
+    }
+    const found = dfs([init])
+    if (found) {
+      // For finite-horizon violations we may not have a real cycle witness (infinite-state / acyclic models).
+      // Returning an empty cycle keeps the witness as a finite prefix trace.
+      return {status: 'violated', name, pathToCycle: found, cycle: []}
+    }
+    if (hitLimit) break
+  }
+
+  if (hitLimit) {
+    return {status: 'inconclusive', name, reason: `state limit reached (${maxStates} product states)`}
+  }
+  return {status: 'satisfied', name}
+}
+
+function checkFiniteHorizonWithFairness<S>(
+  formula: TemporalProp<S>,
+  horizon: number,
+  getInitialStates: () => S[],
+  getSuccessors: (state: S) => S[],
+  stateKey: (state: S) => string,
+  stutter: (state: S) => S,
+  maxStates: number,
+  fairness: FairnessConstraint<S>[],
+  name: string,
+): TemporalCheckResult<S> {
+  const initials = getInitialStates()
+
+  // No traces => vacuously satisfied
+  if (initials.length === 0) {
+    return {status: 'satisfied', name}
+  }
+
+  let hitLimit = false
+  let explored = 0
+  let sawInconclusiveFairness = false
+
+  const fairCache = new Map<string, FairCycleReachability>()
+
+  const step = (s: S): S[] => {
+    const succs = getSuccessors(s)
+    return succs.length === 0 ? [stutter(s)] : succs
+  }
+
+  const fairExtension = (s: S): FairCycleReachability => {
+    const k = stateKey(s)
+    const cached = fairCache.get(k)
+    if (cached) return cached
+    const r = reachableFairCycleFrom(s, getSuccessors, stateKey, maxStates, fairness, stutter)
+    fairCache.set(k, r)
+    return r
+  }
+
+  function dfs(trace: S[]): S[] | null {
+    if (hitLimit) return null
+    const depth = trace.length - 1
+
+    if (depth === horizon) {
+      const ok = evalFiniteHorizonOnTrace(formula, trace, 0)
+      if (ok) return null
+
+      // The prefix violates the property. Only count it as a real counterexample
+      // if the last state can be extended to a fair infinite execution.
+      // biome-ignore lint/style/noNonNullAssertion: trace is never empty
+      const leaf = trace[depth]!
+      const fair = fairExtension(leaf)
+      if (fair === 'yes') return trace
+      if (fair === 'inconclusive') sawInconclusiveFairness = true
+      return null
+    }
+
+    // biome-ignore lint/style/noNonNullAssertion: trace is never empty
+    const cur = trace[depth]!
+    for (const nxt of step(cur)) {
+      explored++
+      if (explored > maxStates) {
+        hitLimit = true
+        return null
+      }
+      const found = dfs([...trace, nxt])
+      if (found) return found
+    }
+
+    return null
+  }
+
+  for (const init of initials) {
+    explored++
+    if (explored > maxStates) {
+      hitLimit = true
+      break
+    }
+    const found = dfs([init])
+    if (found) {
+      return {status: 'violated', name, pathToCycle: found, cycle: []}
+    }
+    if (hitLimit) break
+  }
+
+  if (hitLimit || sawInconclusiveFairness) {
+    return {status: 'inconclusive', name, reason: `state limit reached (${maxStates} product states)`}
+  }
+  return {status: 'satisfied', name}
+}
+
 /**
  * Check if a state satisfies the atomic requirements of a Büchi state
  */
@@ -1118,6 +1509,27 @@ export function checkTemporal<S>(
   const simplified = simplifyTemporalProp(formula)
   if (simplified.type === 'true') {
     return {status: 'satisfied', name}
+  }
+
+  // Finite-horizon (boolean + next) formulas can be decided without Büchi cycle detection.
+  // Under fairness, we only treat a violating prefix as a real counterexample if it can be
+  // extended to a fair infinite execution (reachable fair cyclic SCC).
+  const horizon = finiteHorizonDepth(simplified)
+  if (horizon !== null) {
+    if (fairness.length === 0) {
+      return checkFiniteHorizon(simplified, horizon, getInitialStates, getSuccessors, stutter, maxStates, name)
+    }
+    return checkFiniteHorizonWithFairness(
+      simplified,
+      horizon,
+      getInitialStates,
+      getSuccessors,
+      stateKey,
+      stutter,
+      maxStates,
+      fairness,
+      name,
+    )
   }
 
   // We check if ¬φ has an accepting run. If yes => φ is violated.
