@@ -293,6 +293,56 @@ describe('bugs fixed', () => {
     const [result] = check(model, {properties: [prop], maxStates: 5})
     expect(result?.status).toBe('violated')
   })
+
+  test('BUG: next() should be violated on unbounded models when the counterexample is visible in a finite prefix', () => {
+    type S = {step: number}
+
+    const model: Model<S> = {
+      init: () => [{step: 0}],
+      next: (s) => ({action: 'inc', state: {step: s.step + 1}}),
+      invariants: [],
+    }
+
+    // Property: ○(step == 99) - but next state is step=1, so violated.
+    const prop = next(atom('step == 99', (s: S) => s.step === 99))
+    const [result] = check(model, {properties: [prop], maxStates: 10})
+    expect(result?.status).toBe('violated')
+  })
+
+  test('BUG: nested next() should be violated on unbounded models when the counterexample is visible in a finite prefix', () => {
+    type S = {step: number}
+
+    const model: Model<S> = {
+      init: () => [{step: 0}],
+      next: (s) => ({action: 'inc', state: {step: s.step + 1}}),
+      invariants: [],
+    }
+
+    // Property: ○○(step == 99) - but two steps ahead is step=2, so violated.
+    const prop = next(next(atom('step == 99', (s: S) => s.step === 99)))
+    const [result] = check(model, {properties: [prop], maxStates: 10})
+    expect(result?.status).toBe('violated')
+  })
+
+  test('BUG: until() should be violated on unbounded models when P becomes false before Q is true (finite bad prefix)', () => {
+    type S = {step: number}
+
+    const model: Model<S> = {
+      init: () => [{step: 0}],
+      next: (s) => ({action: 'inc', state: {step: s.step + 1}}),
+      invariants: [],
+    }
+
+    // Property: (step < 5) U (step == 999)
+    // P becomes false at step=5 before any Q, so violated (finite witness).
+    const {until} = require('./index')
+    const P = atom('step < 5', (s: S) => s.step < 5)
+    const Q = atom('step == 999', (s: S) => s.step === 999)
+    const prop = until(P, Q)
+
+    const [result] = check(model, {properties: [prop], maxStates: 100})
+    expect(result?.status).toBe('violated')
+  })
 })
 
 // =============================================================================

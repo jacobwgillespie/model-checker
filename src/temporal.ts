@@ -1457,6 +1457,115 @@ function checkFiniteHorizonWithFairness<S>(
 }
 
 /**
+ * Opportunistic early violation detection for top-level `P U Q` when `P` and `Q` are
+ * *state-only* formulas (no temporal operators).
+ *
+ * If we find a path where `Q` has not occurred yet and `P` becomes false, the formula is
+ * violated on that path regardless of any future extension.
+ *
+ * This does NOT detect the pure-liveness counterexample to `P U Q` where `P` holds forever
+ * and `Q` never occurs (that still requires ω-reasoning / cycles / abstraction).
+ */
+function checkUntilEarlyViolation<S>(
+  left: TemporalProp<S>,
+  right: TemporalProp<S>,
+  getInitialStates: () => S[],
+  getSuccessors: (state: S) => S[],
+  stateKey: (state: S) => string,
+  maxStates: number,
+  fairness: FairnessConstraint<S>[],
+  stutter: (state: S) => S,
+  name: string,
+): TemporalCheckResult<S> | null {
+  const dl = finiteHorizonDepth(left)
+  const dr = finiteHorizonDepth(right)
+  if (dl !== 0 || dr !== 0) return null
+
+  const evalOn = (p: TemporalProp<S>, s: S) => evalFiniteHorizonOnTrace(p, [s], 0)
+
+  const fairCache = new Map<string, FairCycleReachability>()
+  const fairExtension = (s: S): FairCycleReachability => {
+    if (fairness.length === 0) return 'yes'
+    const k = stateKey(s)
+    const cached = fairCache.get(k)
+    if (cached) return cached
+    const r = reachableFairCycleFrom(s, getSuccessors, stateKey, maxStates, fairness, stutter)
+    fairCache.set(k, r)
+    return r
+  }
+
+  const nodes = new Map<string, S>()
+  const pred = new Map<string, string | null>()
+  const queue: string[] = []
+
+  const initStates = getInitialStates()
+  for (const init of initStates) {
+    const q0 = evalOn(right, init)
+    if (q0) continue // already satisfied on this path
+
+    const p0 = evalOn(left, init)
+    if (!p0) {
+      const fair = fairExtension(init)
+      if (fair === 'yes') {
+        return {status: 'violated', name, pathToCycle: [init], cycle: []}
+      }
+      // If fairness says "no/inconclusive", don't conclude here; fall back to Büchi.
+      continue
+    }
+
+    const k0 = stateKey(init)
+    if (!nodes.has(k0)) {
+      if (nodes.size >= maxStates) return null
+      nodes.set(k0, init)
+      pred.set(k0, null)
+      queue.push(k0)
+    }
+  }
+
+  while (queue.length > 0) {
+    const k = queue.shift()
+    if (!k) break
+    const s = nodes.get(k)
+    if (!s) continue
+
+    const succs = getSuccessors(s)
+    const effSuccs = succs.length === 0 ? [stutter(s)] : succs
+
+    for (const next of effSuccs) {
+      const q = evalOn(right, next)
+      if (q) continue // satisfied along this branch; stop tracking it
+
+      const p = evalOn(left, next)
+      if (!p) {
+        const fair = fairExtension(next)
+        if (fair !== 'yes') continue
+
+        // Reconstruct prefix path to `k`, then append `next`.
+        const pathKeys: string[] = []
+        let cur: string | null = k
+        while (cur !== null) {
+          pathKeys.push(cur)
+          cur = pred.get(cur) ?? null
+        }
+        pathKeys.reverse()
+        const pathToCycle = pathKeys.map((kk) => nodes.get(kk)).filter((x): x is S => x !== undefined)
+        pathToCycle.push(next)
+        return {status: 'violated', name, pathToCycle, cycle: []}
+      }
+
+      const nk = stateKey(next)
+      if (nodes.has(nk)) continue
+      if (nodes.size >= maxStates) return null
+      nodes.set(nk, next)
+      pred.set(nk, k)
+      queue.push(nk)
+    }
+  }
+
+  return null
+}
+
+/**
  * Check if a state satisfies the atomic requirements of a Büchi state
  */
 function stateMatchesBuchiState<S>(
@@ -1530,6 +1639,22 @@ export function checkTemporal<S>(
       fairness,
       name,
     )
+  }
+
+  // Opportunistic early violation detection for some monitorable formulas.
+  if (simplified.type === 'until') {
+    const early = checkUntilEarlyViolation(
+      simplified.left,
+      simplified.right,
+      getInitialStates,
+      getSuccessors,
+      stateKey,
+      maxStates,
+      fairness,
+      stutter,
+      name,
+    )
+    if (early) return early
   }
 
   // We check if ¬φ has an accepting run. If yes => φ is violated.

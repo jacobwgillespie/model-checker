@@ -539,6 +539,25 @@ describe('until()', () => {
     const results = checkTemporalProperties(model, [prop], {maxStates: 100})
     expect(results[0].status).toBe('violated')
   })
+
+  test('violated when P becomes false before Q holds (finite bad prefix, even on unbounded model)', () => {
+    type S = {step: number}
+
+    const model: Model<S> = {
+      init: () => [{step: 0}],
+      next: (s) => ({action: 'inc', state: {step: s.step + 1}}),
+      invariants: [],
+    }
+
+    const P = atom('step < 5', (s: S) => s.step < 5)
+    const Q = atom('step == 999', (s: S) => s.step === 999)
+    const prop = until(P, Q)
+
+    // Counterexample is visible at step=5 (P false before any Q), so this should be violated
+    // even though the model is unbounded/infinite.
+    const results = checkTemporalProperties(model, [prop], {maxStates: 100})
+    expect(results[0].status).toBe('violated')
+  })
 })
 
 // =============================================================================
